@@ -1,0 +1,27 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.tmp
+
+# Logs & temporary files
+*.log
+bridge_boot.log
+
+# PyInstaller build / release outputs
+build/
+dist/
+dist_*/
+
+# Large native binaries & dev archives (distributed via GitHub Releases)
+*.dll
+*.a
+*.7z
+*.zip
+include/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
