@@ -17,6 +17,7 @@ from app.history import watch_history
 from app.i18n import i18n
 from app.icons import svg_icon
 from app.preferences import preferences
+from app.version import APP_VERSION
 
 
 class SettingsCard(QFrame):
@@ -91,6 +92,7 @@ class SettingsPage(QWidget):
     open_downloads_requested = Signal()
     button_style_changed = Signal(str)
     glass_mode_changed = Signal(str)
+    check_updates_requested = Signal()
 
     INSTAPAY_NUMBER = "01092610862"
 
@@ -169,12 +171,21 @@ class SettingsPage(QWidget):
         self.card_downloads.clicked.connect(self.open_downloads_requested.emit)
         self.grid.addWidget(self.card_downloads, 3, 1)
 
-        # Row 4: Highlighted InstaPay Support Card for Designer Eng. Hamzawy
+        # Row 4: Check for Updates (GitHub Releases)
+        self.card_check_update = SettingsCard(
+            "refresh",
+            i18n.t("set_check_update_title"),
+            i18n.t("set_check_update_sub", version=APP_VERSION),
+        )
+        self.card_check_update.clicked.connect(self.check_updates_requested.emit)
+        self.grid.addWidget(self.card_check_update, 4, 0, 1, 2)
+
+        # Row 5: Highlighted InstaPay Support Card for Designer Eng. Hamzawy
         self.card_instapay = SettingsCard(
             "info", i18n.t("instapay_title"), i18n.t("instapay_sub"), highlight=True
         )
         self.card_instapay.clicked.connect(self._copy_instapay)
-        self.grid.addWidget(self.card_instapay, 4, 0, 1, 2)
+        self.grid.addWidget(self.card_instapay, 5, 0, 1, 2)
 
         root.addLayout(self.grid)
         root.addStretch()
@@ -236,5 +247,11 @@ class SettingsPage(QWidget):
         self.card_folder.title_lbl.setText(i18n.t("set_dl_folder_title"))
         self.card_downloads.title_lbl.setText(i18n.t("downloads"))
         self.card_downloads.sub_lbl.setText(i18n.t("set_dl_mgr_sub"))
+        self.card_check_update.title_lbl.setText(i18n.t("set_check_update_title"))
+        self.card_check_update.sub_lbl.setText(i18n.t("set_check_update_sub", version=APP_VERSION))
         self.card_instapay.title_lbl.setText(i18n.t("instapay_title"))
         self.card_instapay.sub_lbl.setText(i18n.t("instapay_sub"))
+
+    def set_update_subtitle(self, text: str):
+        """Update the subtitle shown on the GitHub Updates card."""
+        self.card_check_update.sub_lbl.setText(text)

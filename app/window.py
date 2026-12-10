@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QPoint, QEvent, QTimer
+from PySide6.QtCore import Qt, QSize, QPoint, QEvent, QTimer, QObject, Signal
 from PySide6.QtGui import QKeySequence, QShortcut, QPixmap, QColor, QBrush, QFont, QImage
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -45,6 +46,13 @@ from app.history import watch_history
 from app.custom_sources import custom_sources
 from app.glass import enable_window_effects, set_border_color
 from app.bridge_launcher import ensure_bridge_running, stop_embedded_bridge, get_bridge_url, is_bridge_alive
+from app.updater import UpdateBanner, UpdateDialog, UpdateInfo, check_for_update
+from app.version import APP_VERSION
+
+
+class _UpdateCheckSignals(QObject):
+    finished = Signal(object, bool)
+    failed = Signal(str, bool)
 
 
 class MainWindow(QMainWindow):
@@ -65,7 +73,12 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("MOOZATV v2.2")
+        self.setWindowTitle(f"MOOZATV v{APP_VERSION}")
+        self._latest_update: UpdateInfo | None = None
+        self._checking_updates = False
+        self._upd_sig = _UpdateCheckSignals(self)
+        self._upd_sig.finished.connect(self._on_update_check_done)
+        self._upd_sig.failed.connect(self._on_update_check_failed)
         self.resize(1380, 860)
         self.setMinimumSize(900, 600)
 
@@ -101,6 +114,8 @@ class MainWindow(QMainWindow):
         i18n.on_change(lambda _: self._on_lang_changed())
         download_manager.auto_resume_pending()
         self.connect_bridge()
+        if preferences.get("auto_check_updates", True):
+            QTimer.singleShot(3500, lambda: self.check_app_updates(manual=False))
 
     # ══════════════════════════════════════════════════════════════════════
     #  UI Construction
@@ -127,7 +142,7 @@ class MainWindow(QMainWindow):
         self._load_title_logo()
         tb.addWidget(self.logo_icon)
 
-        self.logo_label = QLabel("MOOZATV v2.2")
+        self.logo_label = QLabel(f"MOOZATV v{APP_VERSION}")
         self.logo_label.setStyleSheet("font-size: 16px; font-weight: 800; color: #e9d5ff; letter-spacing: 1.2px; background: transparent;")
         tb.addWidget(self.logo_label)
 
@@ -181,6 +196,17 @@ class MainWindow(QMainWindow):
 
         tb.addStretch(1)
 
+        self.btn_update_pill = QPushButton()
+        self.btn_update_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update_pill.setStyleSheet(
+            "QPushButton { background: rgba(16,185,129,0.22); border: 1px solid #34d399;"
+            "border-radius: 11px; padding: 3px 11px; color: #6ee7b7; font-size: 11px; font-weight: 900; }"
+            "QPushButton:hover { background: rgba(16,185,129,0.38); color: #ffffff; }"
+        )
+        self.btn_update_pill.clicked.connect(lambda: self._open_update_dialog(auto_start=False))
+        self.btn_update_pill.hide()
+        tb.addWidget(self.btn_update_pill)
+
         self.status_pill = QLabel(i18n.t("starting_bridge"))
         self.status_pill.setStyleSheet(
             "background: rgba(155,89,240,0.16); border: 1px solid rgba(255,255,255,0.18);"
@@ -233,6 +259,12 @@ class MainWindow(QMainWindow):
         tb.addWidget(btn_close)
 
         root.addWidget(self.title_bar)
+
+        self.update_banner = UpdateBanner()
+        self.update_banner.install_clicked.connect(lambda: self._open_update_dialog(auto_start=True))
+        self.update_banner.details_clicked.connect(lambda: self._open_update_dialog(auto_start=False))
+        self.update_banner.dismiss_clicked.connect(self.update_banner.hide)
+        root.addWidget(self.update_banner)
 
         # ── Body (AeroGlass Icon Dock + Channels Drawer + Stack) ─────────
         body = QHBoxLayout()
@@ -442,6 +474,7 @@ class MainWindow(QMainWindow):
         self.settings_page.open_downloads_requested.connect(self.show_downloads)
         self.settings_page.button_style_changed.connect(lambda _: self.apply_visual_theme())
         self.settings_page.glass_mode_changed.connect(lambda _: self.apply_visual_theme())
+        self.settings_page.check_updates_requested.connect(lambda: self.check_app_updates(manual=True))
         self.stack.addWidget(self.settings_page)
 
         # PAGE 7 — Smart TV App Drawer
@@ -827,6 +860,12 @@ class MainWindow(QMainWindow):
         self.downloads_page.retranslate()
         self.extensions_page.retranslate()
         self.settings_page.retranslate()
+        self.update_banner.retranslate()
+        if self._latest_update:
+            self.btn_update_pill.setText(i18n.t("upd_pill_btn", version=self._latest_update.version))
+            self.settings_page.set_update_subtitle(
+                i18n.t("upd_banner_msg", version=self._latest_update.version)
+            )
         if self._active_cat and self.genre_strip.isVisible():
             self.genre_strip.set_genres(extract_catalog_genres(self._active_cat), active=self._active_genre)
 
@@ -1396,6 +1435,60 @@ class MainWindow(QMainWindow):
         on_player = (self.stack.currentIndex() == self.PAGE_PLAYER)
         self.rail.setVisible((not is_fs) and (not on_player))
         self.title_bar.setVisible(not is_fs)
+        if is_fs:
+            self.update_banner.hide()
+
+    # ══════════════════════════════════════════════════════════════════════
+    #  GitHub Auto-Updater & In-App Notifications
+    # ══════════════════════════════════════════════════════════════════════
+    def check_app_updates(self, manual: bool = False):
+        """Check GitHub Releases in a background thread and show banner/pill/dialog on new versions."""
+        if self._checking_updates:
+            return
+        self._checking_updates = True
+        if manual:
+            self.settings_page.set_update_subtitle(i18n.t("upd_checking"))
+
+        def worker():
+            try:
+                info = check_for_update(APP_VERSION, ignore_skipped=manual)
+                self._upd_sig.finished.emit(info, manual)
+            except Exception as exc:
+                self._upd_sig.failed.emit(str(exc), manual)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_check_done(self, info: UpdateInfo | None, manual: bool):
+        self._checking_updates = False
+        if info:
+            self._latest_update = info
+            self.btn_update_pill.setText(i18n.t("upd_pill_btn", version=info.version))
+            self.btn_update_pill.show()
+            self.update_banner.show_update(info)
+            self.settings_page.set_update_subtitle(i18n.t("upd_banner_msg", version=info.version))
+            if manual:
+                self._open_update_dialog(auto_start=False)
+        else:
+            msg = i18n.t("upd_up_to_date", version=APP_VERSION)
+            self.settings_page.set_update_subtitle(msg)
+            if manual:
+                QMessageBox.information(self, i18n.t("upd_dialog_title"), msg)
+
+    def _on_update_check_failed(self, err: str, manual: bool):
+        self._checking_updates = False
+        msg = i18n.t("upd_check_failed", error=err)
+        self.settings_page.set_update_subtitle(msg)
+        if manual:
+            QMessageBox.warning(self, i18n.t("upd_dialog_title"), msg)
+
+    def _open_update_dialog(self, auto_start: bool = False):
+        if not self._latest_update:
+            return
+        dlg = UpdateDialog(self._latest_update, self)
+        dlg.restart_requested.connect(self.close)
+        if auto_start:
+            QTimer.singleShot(80, dlg.start_download)
+        dlg.exec()
         if is_fs:
             self._was_max_before_fs = self.isMaximized()
             self.showFullScreen()

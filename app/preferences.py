@@ -22,6 +22,8 @@ class PreferencesManager:
         "button_style": "aero",
         "glass_mode": "acrylic",
         "pinned_apps": [],
+        "skipped_update_version": "",
+        "auto_check_updates": True,
     }
 
     def __init__(self):
