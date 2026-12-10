@@ -16,6 +16,7 @@ import sys
 import urllib.error
 import urllib.request
 import zipfile
+import requests
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,20 +96,22 @@ def zip_dist(app_dir: Path, zip_path: Path) -> Path:
 
 
 def gh_request(url: str, token: str, method: str = "GET", body: bytes | None = None, content_type: str = "application/json") -> dict:
-    req = urllib.request.Request(
+    resp = requests.request(
+        method,
         url,
         data=body,
-        method=method,
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
             "User-Agent": "MOOZATV-ReleasePublisher/1.0",
             "Content-Type": content_type,
         },
+        timeout=(30, 600),
     )
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return json.loads(raw) if raw.strip() else {}
+    if resp.status_code == 404:
+        raise urllib.error.HTTPError(url, 404, "Not Found", resp.headers, None)
+    resp.raise_for_status()
+    return resp.json() if resp.text.strip() else {}
 
 
 def create_or_update_release(repo: str, version: str, notes: str, zip_path: Path) -> str:
@@ -151,11 +154,24 @@ def create_or_update_release(repo: str, version: str, notes: str, zip_path: Path
 
     upload_tmpl = rel["upload_url"].split("{", 1)[0]
     upload_url = f"{upload_tmpl}?name={zip_path.name}"
+    size = zip_path.stat().st_size
+    print(f"Uploading {zip_path.name} ({size:,} bytes)...", flush=True)
     with zip_path.open("rb") as f:
-        data = f.read()
-    print(f"Uploading {zip_path.name} ({len(data):,} bytes)...")
-    asset_res = gh_request(upload_url, token, method="POST", body=data, content_type="application/zip")
-    print(f"Uploaded asset: {asset_res.get('browser_download_url')}")
+        up_resp = requests.post(
+            upload_url,
+            data=f,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "MOOZATV-ReleasePublisher/1.0",
+                "Content-Type": "application/zip",
+                "Content-Length": str(size),
+            },
+            timeout=(30, 600),
+        )
+        up_resp.raise_for_status()
+        asset_res = up_resp.json()
+    print(f"Uploaded asset: {asset_res.get('browser_download_url')}", flush=True)
     return rel["html_url"]
 
 
