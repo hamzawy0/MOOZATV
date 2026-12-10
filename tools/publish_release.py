@@ -156,10 +156,38 @@ def create_or_update_release(repo: str, version: str, notes: str, zip_path: Path
     upload_url = f"{upload_tmpl}?name={zip_path.name}"
     size = zip_path.stat().st_size
     print(f"Uploading {zip_path.name} ({size:,} bytes)...", flush=True)
+
+    class _ProgressReader:
+        def __init__(self, fh, total: int):
+            self.fh = fh
+            self.total = total
+            self.sent = 0
+            self.last_print = 0.0
+            import time as _t
+            self._time = _t
+            self.start = _t.monotonic()
+
+        def __len__(self) -> int:
+            return self.total
+
+        def read(self, n: int = -1) -> bytes:
+            chunk = self.fh.read(n if n and n > 0 else 1048576)
+            if chunk:
+                self.sent += len(chunk)
+                now = self._time.monotonic()
+                if now - self.last_print >= 3.0 or self.sent >= self.total:
+                    elapsed = max(0.1, now - self.start)
+                    kbps = (self.sent / 1024) / elapsed
+                    pct = (self.sent * 100) / self.total
+                    print(f"  Upload progress: {self.sent / (1024*1024):.1f} / {self.total / (1024*1024):.1f} MB ({pct:.1f}%) @ {kbps:.0f} KB/s", flush=True)
+                    self.last_print = now
+            return chunk
+
     with zip_path.open("rb") as f:
+        reader = _ProgressReader(f, size)
         up_resp = requests.post(
             upload_url,
-            data=f,
+            data=reader,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
@@ -167,7 +195,7 @@ def create_or_update_release(repo: str, version: str, notes: str, zip_path: Path
                 "Content-Type": "application/zip",
                 "Content-Length": str(size),
             },
-            timeout=(30, 600),
+            timeout=(30, 1200),
         )
         up_resp.raise_for_status()
         asset_res = up_resp.json()
