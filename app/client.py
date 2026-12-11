@@ -9,6 +9,7 @@ from app.bridge_launcher import get_bridge_url
 from app.cache import media_cache
 from app.custom_sources import custom_sources
 from app.favorites import favorites
+from app.iptv import iptv_manager
 
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8080"
 
@@ -77,7 +78,7 @@ class BridgeClient:
         except Exception:
             pass
 
-        extra_cats = custom_sources.get_extra_catalogs()
+        extra_cats = iptv_manager.get_extra_catalogs() + custom_sources.get_extra_catalogs()
         merged = extra_cats + (bridge_manifest.get("catalogs") or [])
         bridge_manifest["catalogs"] = custom_sources.sort_catalogs(merged)
         return bridge_manifest
@@ -94,6 +95,10 @@ class BridgeClient:
         custom = custom_sources.get_catalog_items(cat_type, cat_id, search, genre=genre)
         if custom is not None:
             return custom[skip:] if skip > 0 else custom
+
+        iptv_items = iptv_manager.get_catalog_items(cat_type, cat_id, search=search, genre=genre)
+        if iptv_items is not None:
+            return iptv_items[skip:] if skip > 0 else iptv_items
 
         cache_id = f"{cat_id}::g={genre}" if genre else cat_id
 
@@ -148,8 +153,11 @@ class BridgeClient:
         custom_meta = custom_sources.get_item_meta(item_type, item_id)
         if custom_meta is not None:
             return custom_meta
+        iptv_meta = iptv_manager.get_item_meta(item_type, item_id)
+        if iptv_meta is not None:
+            return iptv_meta
         fav = favorites.get_entry(item_id)
-        if fav and (item_id.startswith(("yalla:", "bein:", "m3u_", "direct_")) or fav.get("stream_url")):
+        if fav and (item_id.startswith(("yalla:", "bein:", "m3u_", "direct_", "iptv:")) or fav.get("stream_url")):
             return dict(fav, videos=[])
         cached = media_cache.get_meta(item_type, item_id)
         if cached is not None:
@@ -166,6 +174,9 @@ class BridgeClient:
         custom = custom_sources.get_streams_for_item(item_type, item_id)
         if custom:
             return custom
+        iptv_streams = iptv_manager.get_streams_for_item(item_type, item_id)
+        if iptv_streams:
+            return iptv_streams
         fav = favorites.get_entry(item_id)
         if fav and (fav.get("sources") or fav.get("stream_url")):
             urls = fav.get("sources") or [fav["stream_url"]]

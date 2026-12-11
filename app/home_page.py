@@ -42,18 +42,18 @@ class _OverlayShelfStrip(QWidget):
 
         arrow_css = (
             "QPushButton {"
-            "  background: rgba(8, 10, 20, 0.54);"
-            "  border: 1px solid rgba(255, 255, 255, 0.20);"
+            "  background: rgba(20, 23, 29, 0.72);"
+            "  border: 1px solid rgba(255, 255, 255, 0.16);"
             "  border-radius: 21px;"
             "  color: rgba(255, 255, 255, 0.92);"
             "  font-size: 24px; font-weight: 700; padding-bottom: 3px;"
             "}"
             "QPushButton:hover {"
-            "  background: rgba(15, 18, 34, 0.88);"
+            "  background: rgba(38, 43, 52, 0.94);"
             "  border: 1.5px solid rgba(255, 255, 255, 0.65);"
             "  color: #ffffff;"
             "}"
-            "QPushButton:pressed { background: rgba(155, 89, 240, 0.78); }"
+            "QPushButton:pressed { background: #eef2f6; color: #14171d; }"
         )
         self.btn_left = QPushButton("‹", self)
         self.btn_left.setFixedSize(42, 68)
@@ -396,13 +396,9 @@ class HomePage(QWidget):
             self._load_single_source_view(cat, use_cache=not force_fresh, genre=g)
             return
 
-        # Smart TV Home Launcher Top Rows (Apps Dock + Continue Watching)
+        # Smart TV Home Launcher Top Row (Continue Watching lives in its own dedicated tab)
         if self._catalogs:
             self.shelves_layout.addWidget(self._make_apps_launcher_row(cats))
-        if self._type_filter == "all":
-            cw = self._make_continue_watching_row()
-            if cw is not None:
-                self.shelves_layout.addWidget(cw)
 
         self._load_next_batch(use_cache=not force_fresh)
 
@@ -410,7 +406,7 @@ class HomePage(QWidget):
         """Apple TV / Android TV top row of glossy squircle app icons."""
         box = QFrame()
         box.setStyleSheet(
-            "QFrame#AppsHeroBox { background: rgba(255, 255, 255, 0.035); border: 1px solid rgba(255, 255, 255, 0.11); border-radius: 18px; }"
+            "QFrame#AppsHeroBox { background: rgba(34, 38, 47, 0.72); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 18px; }"
         )
         box.setObjectName("AppsHeroBox")
         lay = QVBoxLayout(box)
@@ -420,7 +416,7 @@ class HomePage(QWidget):
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
         ico = QLabel()
-        ico.setPixmap(svg_icon("apps", "#c4b5fd", 20).pixmap(20, 20))
+        ico.setPixmap(svg_icon("apps", "#eef2f6", 20).pixmap(20, 20))
         ico.setStyleSheet("background: transparent;")
         hdr.addWidget(ico)
 
@@ -507,11 +503,6 @@ class HomePage(QWidget):
         btn_reset.clicked.connect(lambda: self.source_combo.setCurrentIndex(0))
         lh_lay.addWidget(btn_reset)
         self.shelves_layout.addWidget(lib_hdr)
-
-        # Always show Continue Watching first when entering a library
-        cw = self._make_continue_watching_row()
-        if cw is not None:
-            self.shelves_layout.addWidget(cw)
 
         genres = extract_catalog_genres(cat)
         if genres and not genre:

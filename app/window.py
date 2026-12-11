@@ -27,9 +27,12 @@ from PySide6.QtWidgets import (
 
 from app.apps_drawer_page import AppsDrawerPage
 from app.cache import media_cache
+from app.continue_page import ContinueWatchingPage
 from app.details_page import DetailsPage
 from app.i18n import i18n
 from app.icons import svg_icon
+from app.iptv import iptv_manager
+from app.live_tv_page import LiveTVPage
 from app.matches_page import MatchesPage
 from app.preferences import preferences
 from app.styles import build_stylesheet, FALLBACK_BG
@@ -70,16 +73,19 @@ class MainWindow(QMainWindow):
     PAGE_SETTINGS = 6
     PAGE_APPS = 7
     PAGE_MATCHES = 8
+    PAGE_LIVE_TV = 9
+    PAGE_CONTINUE = 10
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"MOOZATV v{APP_VERSION}")
         self._latest_update: UpdateInfo | None = None
         self._checking_updates = False
+        self._played_from_live_tv = False
         self._upd_sig = _UpdateCheckSignals(self)
         self._upd_sig.finished.connect(self._on_update_check_done)
         self._upd_sig.failed.connect(self._on_update_check_failed)
-        self.resize(1380, 860)
+        self.resize(1420, 880)
         self.setMinimumSize(900, 600)
 
         self.client = BridgeClient(DEFAULT_BRIDGE_URL)
@@ -129,78 +135,102 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ── AeroGlass Smart TV Header Bar ────────────────────────────────
+        # ── Morph Floating Top Navigation Header ────────────────────────
         self.title_bar = QWidget()
         self.title_bar.setObjectName("TitleBar")
-        self.title_bar.setFixedHeight(50)
+        self.title_bar.setFixedHeight(60)
         tb = QHBoxLayout(self.title_bar)
-        tb.setContentsMargins(14, 0, 8, 0)
-        tb.setSpacing(8)
+        tb.setContentsMargins(16, 6, 12, 6)
+        tb.setSpacing(10)
 
         # App monogram icon + title
         self.logo_icon = QLabel()
         self._load_title_logo()
         tb.addWidget(self.logo_icon)
 
-        self.logo_label = QLabel(f"MOOZATV v{APP_VERSION}")
-        self.logo_label.setStyleSheet("font-size: 16px; font-weight: 800; color: #e9d5ff; letter-spacing: 1.2px; background: transparent;")
+        self.logo_label = QLabel(f"MOOZATV • v{APP_VERSION}")
+        self.logo_label.setStyleSheet("font-size: 15.5px; font-weight: 800; color: #ffffff; letter-spacing: 0.6px; background: transparent;")
         tb.addWidget(self.logo_label)
 
-        # Fixed Global Back button (placed before variable-width status pill so coordinates never shift)
-        self.btn_global_back = QPushButton("  " + i18n.t("back"))
+        # Compact Global Back button (enabled when leaving main tabs)
+        self.btn_global_back = QPushButton(" " + i18n.t("back"))
         self.btn_global_back.setObjectName("BackBtn")
-        self.btn_global_back.setIcon(svg_icon("back", "#f0f0f8", 15))
-        self.btn_global_back.setIconSize(QSize(15, 15))
+        self.btn_global_back.setIcon(svg_icon("back", "#f0f0f8", 14))
+        self.btn_global_back.setIconSize(QSize(14, 14))
         self.btn_global_back.setFixedHeight(32)
-        self.btn_global_back.setMinimumWidth(88)
         self.btn_global_back.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_global_back.setToolTip(i18n.t("back"))
         self.btn_global_back.clicked.connect(self._on_global_back)
         self.btn_global_back.setEnabled(False)
         tb.addWidget(self.btn_global_back)
 
-        # Fixed Global Refresh button (reloads sections & live lists from any screen)
-        self.btn_global_refresh = QPushButton("  " + i18n.t("refresh"))
-        self.btn_global_refresh.setObjectName("ConnectBtn")
-        self.btn_global_refresh.setIcon(svg_icon("refresh", "#ffffff", 15))
-        self.btn_global_refresh.setIconSize(QSize(15, 15))
-        self.btn_global_refresh.setFixedHeight(32)
-        self.btn_global_refresh.setMinimumWidth(94)
-        self.btn_global_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_global_refresh.setToolTip(i18n.t("refresh"))
-        self.btn_global_refresh.clicked.connect(self._on_global_refresh)
-        tb.addWidget(self.btn_global_refresh)
-
         tb.addStretch(1)
 
-        # Centered Apple TV / Android TV Glass Navigation Pills
+        # Centered Morph Floating Capsule Navigation Bar
+        self.nav_capsule = QFrame()
+        self.nav_capsule.setObjectName("MorphNavCapsule")
+        self.nav_capsule.setFixedHeight(44)
+        nc = QHBoxLayout(self.nav_capsule)
+        nc.setContentsMargins(10, 4, 10, 4)
+        nc.setSpacing(4)
+
         self._top_pills: dict[str, QPushButton] = {}
+        self._icon_nav_keys = {"apps", "favorites", "search", "settings"}
         for key, label_key, slot in [
             ("home", "home", self.show_home),
-            ("apps", "apps_drawer", self.show_apps_drawer),
-            ("matches", "matches_nav", self.show_matches),
-            ("channels", "channels", self.show_channels),
-            ("favorites", "favorites", self.show_favorites),
-            ("extensions", "nav_extensions", self.show_extensions),
-            ("settings", "settings", self.show_settings),
+            ("live_tv", "nav_live_tv", self.show_live_tv),
+            ("movies", "nav_movies", self.show_movies_filter),
+            ("series", "nav_series", self.show_series_filter),
+            ("matches", "nav_matches", self.show_matches),
+            ("history", "nav_continue", self.show_continue_watching),
         ]:
             pb = QPushButton(i18n.t(label_key))
-            if key == "matches":
-                pb.setIcon(svg_icon("matches", "#6ee7b7", 15))
-                pb.setIconSize(QSize(15, 15))
-                pb.setText("  " + i18n.t(label_key))
             pb.setCursor(Qt.CursorShape.PointingHandCursor)
             pb.clicked.connect(slot)
             self._top_pills[key] = pb
-            tb.addWidget(pb)
+            nc.addWidget(pb)
 
+        for key, ico_name, tip_key, slot in [
+            ("apps", "apps", "apps_drawer", self.show_apps_drawer),
+            ("favorites", "heart", "favorites", self.show_favorites),
+            ("search", "search", "search", self.show_channels_search),
+        ]:
+            ib = QPushButton()
+            ib.setObjectName("NavIconPill")
+            ib.setIcon(svg_icon(ico_name, "#cbd5e1", 16))
+            ib.setIconSize(QSize(16, 16))
+            ib.setToolTip(i18n.t(tip_key))
+            ib.setCursor(Qt.CursorShape.PointingHandCursor)
+            ib.clicked.connect(slot)
+            self._top_pills[key] = ib
+            nc.addWidget(ib)
+
+        # Global Refresh right inside the Morph Capsule
+        self.btn_global_refresh = QPushButton(i18n.t("refresh"))
+        self.btn_global_refresh.setObjectName("TopNavPill")
+        self.btn_global_refresh.setToolTip(i18n.t("refresh"))
+        self.btn_global_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_global_refresh.clicked.connect(self._on_global_refresh)
+        nc.addWidget(self.btn_global_refresh)
+
+        sb = QPushButton()
+        sb.setObjectName("NavIconPill")
+        sb.setIcon(svg_icon("settings", "#cbd5e1", 16))
+        sb.setIconSize(QSize(16, 16))
+        sb.setToolTip(i18n.t("settings"))
+        sb.setCursor(Qt.CursorShape.PointingHandCursor)
+        sb.clicked.connect(self.show_settings)
+        self._top_pills["settings"] = sb
+        nc.addWidget(sb)
+
+        tb.addWidget(self.nav_capsule)
         tb.addStretch(1)
 
         self.btn_update_pill = QPushButton()
         self.btn_update_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_update_pill.setStyleSheet(
             "QPushButton { background: rgba(16,185,129,0.22); border: 1px solid #34d399;"
-            "border-radius: 11px; padding: 3px 11px; color: #6ee7b7; font-size: 11px; font-weight: 900; }"
+            "border-radius: 11px; padding: 4px 11px; color: #6ee7b7; font-size: 11px; font-weight: 900; }"
             "QPushButton:hover { background: rgba(16,185,129,0.38); color: #ffffff; }"
         )
         self.btn_update_pill.clicked.connect(lambda: self._open_update_dialog(auto_start=False))
@@ -209,31 +239,40 @@ class MainWindow(QMainWindow):
 
         self.status_pill = QLabel(i18n.t("starting_bridge"))
         self.status_pill.setStyleSheet(
-            "background: rgba(155,89,240,0.16); border: 1px solid rgba(255,255,255,0.18);"
-            "border-radius: 11px; padding: 3px 10px; color: #e2d4ff; font-size: 11px; font-weight: 700;"
+            "background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12);"
+            "border-radius: 11px; padding: 3px 10px; color: #9aa3b2; font-size: 11px; font-weight: 700;"
         )
         tb.addWidget(self.status_pill)
 
-        # 1-Click Button Style Switcher right in Title Bar
+        # 1-Click Theme Style Switcher
         self.btn_quick_style = QPushButton()
         self.btn_quick_style.setObjectName("TitleBtn")
-        self.btn_quick_style.setIcon(svg_icon("palette", "#e9d5ff", 16))
-        self.btn_quick_style.setIconSize(QSize(16, 16))
+        self.btn_quick_style.setIcon(svg_icon("palette", "#eef2f6", 15))
+        self.btn_quick_style.setIconSize(QSize(15, 15))
         self.btn_quick_style.setToolTip(i18n.t("btn_style_title"))
         self.btn_quick_style.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_quick_style.clicked.connect(self._quick_cycle_button_style)
         tb.addWidget(self.btn_quick_style)
 
-        # Smart TV Live Digital Clock
+        # Stacked Smart TV Clock + Date
+        clock_col = QVBoxLayout()
+        clock_col.setContentsMargins(2, 0, 2, 0)
+        clock_col.setSpacing(0)
         self.clock_lbl = QLabel(time.strftime("%H:%M"))
-        self.clock_lbl.setStyleSheet(
-            "color: #e2e8f0; font-size: 13px; font-weight: 800; padding: 0 6px; background: transparent;"
-        )
-        tb.addWidget(self.clock_lbl)
+        self.clock_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.clock_lbl.setStyleSheet("color: #ffffff; font-size: 15px; font-weight: 800; background: transparent;")
+        self.date_lbl = QLabel(time.strftime("%a, %d %b"))
+        self.date_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.date_lbl.setStyleSheet("color: #9aa3b2; font-size: 9.5px; font-weight: 600; background: transparent;")
+        clock_col.addWidget(self.clock_lbl)
+        clock_col.addWidget(self.date_lbl)
+        tb.addLayout(clock_col)
 
         self._clock_timer = QTimer(self)
         self._clock_timer.setInterval(15000)
-        self._clock_timer.timeout.connect(lambda: self.clock_lbl.setText(time.strftime("%H:%M")))
+        self._clock_timer.timeout.connect(
+            lambda: (self.clock_lbl.setText(time.strftime("%H:%M")), self.date_lbl.setText(time.strftime("%a, %d %b")))
+        )
         self._clock_timer.start()
 
         self.lang_btn = QPushButton("عربي" if i18n.lang == "en" else "EN")
@@ -301,6 +340,7 @@ class MainWindow(QMainWindow):
         self._rail_btns["settings"] = b_set
         rail_lay.addWidget(b_set, 0, Qt.AlignmentFlag.AlignCenter)
 
+        self.rail.hide()
         body.addWidget(self.rail)
 
         # 2. Collapsible Channels Drawer (shown when browsing Channels)
@@ -475,6 +515,8 @@ class MainWindow(QMainWindow):
         self.settings_page.button_style_changed.connect(lambda _: self.apply_visual_theme())
         self.settings_page.glass_mode_changed.connect(lambda _: self.apply_visual_theme())
         self.settings_page.check_updates_requested.connect(lambda: self.check_app_updates(manual=True))
+        self.settings_page.open_extensions_requested.connect(self.show_extensions)
+        self.settings_page.subscriptions_changed.connect(self._on_subscriptions_changed)
         self.stack.addWidget(self.settings_page)
 
         # PAGE 7 — Smart TV App Drawer
@@ -488,6 +530,18 @@ class MainWindow(QMainWindow):
         self.matches_page = MatchesPage()
         self.matches_page.watch_match.connect(self._watch_match_live)
         self.stack.addWidget(self.matches_page)
+
+        # PAGE 9 — Morph 3-Pane Live TV Screen
+        self.live_tv_page = LiveTVPage()
+        self.live_tv_page.watch_channel.connect(self._watch_live_channel)
+        self.live_tv_page.open_iptv_settings.connect(lambda: (self.show_settings(), self.settings_page.open_section("add_sub")))
+        self.stack.addWidget(self.live_tv_page)
+
+        # PAGE 10 — Standalone Continue Watching Tab
+        self.continue_page = ContinueWatchingPage()
+        self.continue_page.item_clicked_with_context.connect(self._set_item_context)
+        self.continue_page.item_clicked.connect(self.open_item)
+        self.stack.addWidget(self.continue_page)
 
         root.addLayout(body, 1)
         self._style_rail("home")
@@ -524,22 +578,19 @@ class MainWindow(QMainWindow):
             "downloads": "download",
             "extensions": "extensions",
             "settings": "settings",
+            "search": "search",
         }
         for key, btn in self._rail_btns.items():
             is_act = (key == active_key)
-            btn.setIcon(svg_icon(icon_map[key], "#ffffff" if is_act else "#a5adcb", 21))
-            if is_act:
-                btn.setStyleSheet(
-                    "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #a855f7, stop:1 #6366f1);"
-                    "border: 1px solid rgba(255,255,255,0.38); border-radius: 14px; }"
-                )
-            else:
-                btn.setStyleSheet(
-                    "QPushButton { background: transparent; border: 1px solid transparent; border-radius: 14px; }"
-                    "QPushButton:hover { background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.18); }"
-                )
+            btn.setIcon(svg_icon(icon_map.get(key, "apps"), "#14171d" if is_act else "#a5adcb", 21))
         for key, pb in self._top_pills.items():
-            pb.setObjectName("TopNavPillActive" if key == active_key else "TopNavPill")
+            is_act = (key == active_key)
+            if key in self._icon_nav_keys:
+                pb.setObjectName("NavIconPillActive" if is_act else "NavIconPill")
+                ico_c = "#14171d" if is_act else "#cbd5e1"
+                pb.setIcon(svg_icon(icon_map.get(key, "apps"), ico_c, 16))
+            else:
+                pb.setObjectName("TopNavPillActive" if is_act else "TopNavPill")
             pb.style().unpolish(pb)
             pb.style().polish(pb)
 
@@ -558,14 +609,15 @@ class MainWindow(QMainWindow):
 
     def _on_global_refresh(self):
         self.btn_global_refresh.setEnabled(False)
-        self.btn_global_refresh.setText("  " + i18n.t("refreshing"))
+        self.btn_global_refresh.setText(i18n.t("refreshing"))
         self.status_pill.setText(i18n.t("refreshing"))
         media_cache.clear_all()
         custom_sources._m3u_cache.clear()
+        iptv_manager.clear_runtime_cache()
 
         def finish():
             self.btn_global_refresh.setEnabled(True)
-            self.btn_global_refresh.setText("  " + i18n.t("refresh"))
+            self.btn_global_refresh.setText(i18n.t("refresh"))
 
         def on_ok(manifest):
             self.catalogs = manifest.get("catalogs", [])
@@ -573,12 +625,13 @@ class MainWindow(QMainWindow):
             self.apps_page.set_catalogs(self.catalogs)
             self.status_pill.setText(i18n.t("connected_count", count=len(self.catalogs)))
             self.home_page.set_data(self.client, self.catalogs, force_fresh=True)
+            self.live_tv_page.set_data(self.client, self.catalogs, force=True)
             idx = self.stack.currentIndex()
-            if idx == self.PAGE_BROWSE:
+            if idx == self.PAGE_CONTINUE:
+                self.continue_page.refresh()
+            elif idx == self.PAGE_BROWSE:
                 if self._active_nav == "favorites":
                     self.show_favorites()
-                elif self._active_nav == "history":
-                    self.show_continue_watching()
                 elif self._active_cat:
                     self._load_catalog(self._active_cat, genre=self._active_genre)
             elif idx == self.PAGE_EXTENSIONS:
@@ -607,9 +660,58 @@ class MainWindow(QMainWindow):
     def show_home(self):
         self._style_rail("home")
         self.channels_drawer.hide()
+        if self.home_page._type_filter != "all":
+            self.home_page._set_type_filter("all")
         self.stack.setCurrentIndex(self.PAGE_HOME)
         self._sync_all_card_favs()
         self._sync_global_back()
+
+    def show_live_tv(self):
+        self._style_rail("live_tv")
+        self.channels_drawer.hide()
+        self.stack.setCurrentIndex(self.PAGE_LIVE_TV)
+        if not self.live_tv_page._all_channels:
+            self.live_tv_page.set_data(self.client, self.catalogs)
+        self._sync_global_back()
+
+    def show_movies_filter(self):
+        self._style_rail("movies")
+        self.channels_drawer.hide()
+        self.home_page._set_type_filter("movie")
+        self.stack.setCurrentIndex(self.PAGE_HOME)
+        self._sync_global_back()
+
+    def show_series_filter(self):
+        self._style_rail("series")
+        self.channels_drawer.hide()
+        self.home_page._set_type_filter("series")
+        self.stack.setCurrentIndex(self.PAGE_HOME)
+        self._sync_global_back()
+
+    def show_channels_search(self):
+        self._style_rail("search")
+        self.channels_drawer.show()
+        self.stack.setCurrentIndex(self.PAGE_BROWSE)
+        self.search_input.setFocus()
+        self._sync_global_back()
+
+    def _watch_live_channel(self, ch: dict, playlist: list, idx: int):
+        self.current_meta = ch
+        self._played_from_matches = False
+        self._played_from_live_tv = True
+        self._context_items = list(playlist)
+        self._context_index = idx
+        self.fetch_and_play(
+            ch.get("type", "tv"),
+            ch.get("id", ""),
+            ch.get("name", ""),
+            playlist_items=playlist,
+            playlist_index=idx,
+        )
+
+    def _on_subscriptions_changed(self):
+        self.live_tv_page.refresh_live_tv(force=True)
+        self.refresh_manifest_only()
 
     def show_apps_drawer(self):
         self._style_rail("apps")
@@ -678,28 +780,10 @@ class MainWindow(QMainWindow):
         self._sync_global_back()
 
     def show_continue_watching(self):
-        self._browse_token += 1
         self._style_rail("history")
         self.channels_drawer.hide()
-        self._active_cat = None
-        self._active_genre = None
-        self.genre_strip.hide()
-        self._has_more = False
-        self.btn_load_more.hide()
-        self.stack.setCurrentIndex(self.PAGE_BROWSE)
-        self.scroll.verticalScrollBar().setValue(0)
-        recent = watch_history.get_recent(30)
-        self.section_header.setText(f"{i18n.t('continue_watching')}  ({len(recent)})")
-        metas = [
-            {
-                "id": r.get("parent_id") or r.get("id"),
-                "type": r.get("type", "movie"),
-                "name": r.get("title", ""),
-                "poster": r.get("poster", ""),
-            }
-            for r in recent
-        ]
-        self._populate_grid(metas)
+        self.continue_page.refresh()
+        self.stack.setCurrentIndex(self.PAGE_CONTINUE)
         self._sync_global_back()
 
     def show_downloads(self):
@@ -724,6 +808,12 @@ class MainWindow(QMainWindow):
     def _back_from_details(self):
         if self._active_nav == "home":
             self.show_home()
+        elif self._active_nav == "movies":
+            self.show_movies_filter()
+        elif self._active_nav == "series":
+            self.show_series_filter()
+        elif self._active_nav == "live_tv":
+            self.show_live_tv()
         elif self._active_nav == "apps":
             self.show_apps_drawer()
         elif self._active_nav == "matches":
@@ -793,7 +883,7 @@ class MainWindow(QMainWindow):
         hwnd = int(self.winId())
         self._glass_ok = enable_window_effects(hwnd, mode=preferences.glass_mode)
         if self._glass_ok:
-            set_border_color(hwnd, 155, 89, 240)
+            set_border_color(hwnd, 90, 98, 114)
         else:
             self.setStyleSheet(FALLBACK_BG)
 
@@ -819,40 +909,35 @@ class MainWindow(QMainWindow):
         self.btn_search.setText("  " + i18n.t("search"))
         self.btn_load_more.setText(i18n.t("load_more"))
         self.btn_browse_back.setText("←  " + i18n.t("back_to_browse"))
-        self.btn_global_back.setText("  " + i18n.t("back"))
-        self.btn_global_refresh.setText("  " + i18n.t("refresh"))
+        self.btn_global_back.setText(" " + i18n.t("back"))
+        self.btn_global_refresh.setText(i18n.t("refresh"))
         self.btn_quick_style.setToolTip(i18n.t("btn_style_title"))
 
         top_labels = {
             "home": "home",
-            "apps": "apps_drawer",
-            "matches": "matches_nav",
-            "channels": "channels",
-            "favorites": "favorites",
-            "extensions": "nav_extensions",
-            "settings": "settings",
+            "live_tv": "nav_live_tv",
+            "movies": "nav_movies",
+            "series": "nav_series",
+            "matches": "nav_matches",
+            "history": "nav_continue",
         }
         for k, tkey in top_labels.items():
             if k in self._top_pills:
-                prefix = "  " if k == "matches" else ""
-                self._top_pills[k].setText(prefix + i18n.t(tkey))
+                self._top_pills[k].setText(i18n.t(tkey))
 
         tips = {
-            "home": i18n.t("home"),
             "apps": i18n.t("apps_drawer"),
-            "matches": i18n.t("matches_nav"),
-            "channels": i18n.t("channels"),
             "favorites": i18n.t("favorites"),
-            "history": i18n.t("continue_watching"),
-            "downloads": i18n.t("downloads"),
-            "extensions": i18n.t("extensions"),
+            "search": i18n.t("search"),
             "settings": i18n.t("settings"),
         }
         for k, tip in tips.items():
-            if k in self._rail_btns:
-                self._rail_btns[k].setToolTip(tip)
+            if k in self._top_pills:
+                self._top_pills[k].setToolTip(tip)
 
         self.home_page.retranslate()
+        self.live_tv_page.retranslate()
+        self.continue_page.retranslate()
         self.apps_page.retranslate()
         self.matches_page.retranslate()
         self.details_page.retranslate()
@@ -890,6 +975,7 @@ class MainWindow(QMainWindow):
             self.apps_page.set_catalogs(self.catalogs)
             self.status_pill.setText(i18n.t("connected_count", count=len(self.catalogs)))
             self.home_page.set_data(self.client, self.catalogs, force_fresh=force_fresh)
+            self.live_tv_page.set_data(self.client, self.catalogs, force=force_fresh)
             if self.stack.currentIndex() == self.PAGE_BROWSE and self._active_cat:
                 self._load_catalog(self._active_cat, genre=self._active_genre)
 
@@ -910,6 +996,7 @@ class MainWindow(QMainWindow):
             self.apps_page.set_catalogs(self.catalogs)
             self.status_pill.setText(i18n.t("connected_count", count=len(self.catalogs)))
             self.home_page.set_data(self.client, self.catalogs, force_fresh=True)
+            self.live_tv_page.set_data(self.client, self.catalogs, force=True)
 
         self._sig_rm = run_async(self.client.get_manifest, on_ok, lambda _: None)
 
@@ -1274,6 +1361,7 @@ class MainWindow(QMainWindow):
             self.extensions_page._render_custom_strip()
         meta["_is_new"] = False
         self._played_from_matches = False
+        self._played_from_live_tv = False
 
         self.status_pill.setText(i18n.t("fetching_details", name=meta.get("name", ""))[:36])
         self.current_meta = meta
@@ -1333,7 +1421,7 @@ class MainWindow(QMainWindow):
         iid = str(meta.get("id", ""))
         mtype = str(meta.get("type") or "movie")
 
-        if mtype == "tv" or iid.startswith(("bein:", "yalla:", "m3u_", "direct_")):
+        if mtype == "tv" or iid.startswith(("bein:", "yalla:", "m3u_", "direct_", "iptv:")) and (":live:" in iid or ":m3u:" in iid or ":stalker:" in iid or mtype == "tv"):
             self.fetch_and_play(
                 mtype,
                 iid,
@@ -1418,25 +1506,34 @@ class MainWindow(QMainWindow):
         self.player_widget.play_local_file(title, file_path, item_id=item_id)
 
     def _exit_player(self):
-        self.rail.show()
         if self._played_from_matches:
             self._played_from_matches = False
             self.show_matches()
-        elif self.current_meta:
+        elif self._played_from_live_tv:
+            self._played_from_live_tv = False
+            self.show_live_tv()
+        elif self.current_meta and str(self.current_meta.get("type", "")) != "tv":
             self.details_page.refresh_progress()
             self.stack.setCurrentIndex(self.PAGE_DETAILS)
             self._sync_detail_fav_btn()
             self._sync_all_card_favs()
             self._sync_global_back()
+        elif self._active_nav == "channels":
+            self.show_channels()
         else:
             self.show_home()
 
     def _handle_fullscreen(self, is_fs: bool):
-        on_player = (self.stack.currentIndex() == self.PAGE_PLAYER)
-        self.rail.setVisible((not is_fs) and (not on_player))
         self.title_bar.setVisible(not is_fs)
         if is_fs:
+            self._was_max_before_fs = self.isMaximized()
             self.update_banner.hide()
+            self.showFullScreen()
+        else:
+            if getattr(self, "_was_max_before_fs", False):
+                self.showMaximized()
+            else:
+                self.showNormal()
 
     # ══════════════════════════════════════════════════════════════════════
     #  GitHub Auto-Updater & In-App Notifications
