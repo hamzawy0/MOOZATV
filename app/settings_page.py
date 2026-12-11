@@ -7,23 +7,26 @@ Matches Screenshot 3 layout:
 """
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QFrame,
     QMessageBox, QApplication, QScrollArea, QPushButton, QLineEdit,
-    QComboBox, QStackedWidget, QFileDialog,
+    QComboBox, QStackedWidget, QFileDialog, QCheckBox,
 )
 
 from app.cache import media_cache
 from app.client import run_async
 from app.downloader import get_downloads_dir
-from app.history import watch_history
+from app.history import watch_history, get_app_data_dir
 from app.i18n import i18n
 from app.icons import svg_icon
 from app.iptv import iptv_manager
 from app.preferences import preferences
 from app.version import APP_VERSION
+from app.widgets import PosterCard
 
 
 class SettingsCard(QFrame):
@@ -87,6 +90,7 @@ class SettingsPage(QWidget):
     glass_mode_changed = Signal(str)
     check_updates_requested = Signal()
     subscriptions_changed = Signal()
+    library_display_changed = Signal()
 
     def __init__(self):
         super().__init__()
@@ -94,6 +98,7 @@ class SettingsPage(QWidget):
         self._nav_btns: dict[str, QPushButton] = {}
         self._add_mode = "xtream"
         self._mode_btns: dict[str, QPushButton] = {}
+        self._fav_subs_only: bool = False
         self._build_ui()
 
     def _build_ui(self):
@@ -212,6 +217,16 @@ class SettingsPage(QWidget):
 
     # ── Page 0: Subscriptions Manager ────────────────────────────────────
     def _build_subs_page(self) -> QWidget:
+        wrap = QWidget()
+        outer = QVBoxLayout(wrap)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
+        self.btn_subs_fav_only = QPushButton(i18n.t("fav_providers_only"))
+        self.btn_subs_fav_only.setObjectName("BackBtn")
+        self.btn_subs_fav_only.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_subs_fav_only.clicked.connect(self._toggle_subs_fav_filter)
+        outer.addWidget(self.btn_subs_fav_only, 0, Qt.AlignmentFlag.AlignLeft)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -220,7 +235,8 @@ class SettingsPage(QWidget):
         self._subs_lay.setSpacing(10)
         self._subs_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
         scroll.setWidget(w)
-        return scroll
+        outer.addWidget(scroll, 1)
+        return wrap
 
     # ── Page 1: Quick Source Switcher ────────────────────────────────────
     def _build_switch_page(self) -> QWidget:
@@ -234,6 +250,13 @@ class SettingsPage(QWidget):
         scroll.setWidget(w)
         return scroll
 
+    def _toggle_subs_fav_filter(self):
+        self._fav_subs_only = not self._fav_subs_only
+        self.btn_subs_fav_only.setObjectName("TopNavPillActive" if self._fav_subs_only else "BackBtn")
+        self.btn_subs_fav_only.style().unpolish(self.btn_subs_fav_only)
+        self.btn_subs_fav_only.style().polish(self.btn_subs_fav_only)
+        self._refresh_subs_views()
+
     def _refresh_subs_views(self):
         self.sub_header.setText(self._current_source_text())
         for lay in (self._subs_lay, self._switch_lay):
@@ -242,7 +265,11 @@ class SettingsPage(QWidget):
                 if ch.widget():
                     ch.widget().deleteLater()
 
-        subs = iptv_manager.list_subscriptions()
+        subs = iptv_manager.list_subscriptions(include_disabled=True)
+        if self._fav_subs_only:
+            subs_main = [s for s in subs if preferences.is_favorite_provider(f"iptv:{s['id']}")]
+        else:
+            subs_main = subs
         active = iptv_manager.get_active_subscription()
         active_id = active["id"] if active else ""
 
@@ -255,12 +282,20 @@ class SettingsPage(QWidget):
                 lay.addWidget(empty)
             return
 
+        if not subs_main:
+            empty = QLabel(i18n.t("fav_providers_empty"))
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet("color: #9aa3b2; font-size: 13.5px; padding: 36px 20px;")
+            self._subs_lay.addWidget(empty)
+        else:
+            for s in subs_main:
+                is_act = (s["id"] == active_id)
+                self._subs_lay.addWidget(self._make_sub_row_card(s, is_act, show_delete=True))
+
         for s in subs:
             is_act = (s["id"] == active_id)
-            card = self._make_sub_row_card(s, is_act, show_delete=True)
-            self._subs_lay.addWidget(card)
-            sw_card = self._make_sub_row_card(s, is_act, show_delete=False)
-            self._switch_lay.addWidget(sw_card)
+            self._switch_lay.addWidget(self._make_sub_row_card(s, is_act, show_delete=False))
 
     def _make_sub_row_card(self, s: dict, is_act: bool, show_delete: bool = True) -> QFrame:
         f = QFrame()
@@ -285,7 +320,20 @@ class SettingsPage(QWidget):
         col.addWidget(sub_l)
         lay.addLayout(col, 1)
 
-        if is_act:
+        is_en = s.get("enabled", True)
+        if not is_en:
+            off_lbl = QLabel(i18n.t("srv_disconnected"))
+            off_lbl.setStyleSheet(
+                "background: rgba(239,68,68,0.16); color: #fca5a5; border: 1px solid rgba(239,68,68,0.45);"
+                "border-radius: 9px; padding: 5px 10px; font-size: 11px; font-weight: 800;"
+            )
+            lay.addWidget(off_lbl)
+            btn_en = QPushButton(i18n.t("srv_connect"))
+            btn_en.setObjectName("ConnectBtn")
+            btn_en.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_en.clicked.connect(lambda _, sid=s["id"]: self._enable_sub(sid))
+            lay.addWidget(btn_en)
+        elif is_act:
             act_lbl = QLabel("✓ " + i18n.t("iptv_active_badge"))
             act_lbl.setStyleSheet(
                 "background: #10b981; color: #052e16; border-radius: 9px; padding: 5px 12px; font-size: 11.5px; font-weight: 900; border: none;"
@@ -298,6 +346,20 @@ class SettingsPage(QWidget):
             btn_act.clicked.connect(lambda _, sid=s["id"]: self._activate_sub(sid))
             lay.addWidget(btn_act)
 
+        is_fav = preferences.is_favorite_provider(f"iptv:{s['id']}")
+        btn_star = QPushButton("★" if is_fav else "☆")
+        btn_star.setFixedSize(36, 36)
+        btn_star.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_star.setToolTip(i18n.t("star_provider"))
+        btn_star.setStyleSheet(
+            "QPushButton { background: rgba(250,204,21,0.18); border: 1.5px solid #facc15; border-radius: 10px; color: #facc15; font-size: 16px; font-weight: 900; padding: 0; }"
+            if is_fav else
+            "QPushButton { background: #1e222a; border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; color: #94a3b8; font-size: 16px; font-weight: 900; padding: 0; }"
+            "QPushButton:hover { border-color: #facc15; color: #facc15; }"
+        )
+        btn_star.clicked.connect(lambda _, sid=s["id"]: (preferences.toggle_favorite_provider(f"iptv:{sid}"), self._refresh_subs_views()))
+        lay.addWidget(btn_star)
+
         if show_delete:
             btn_del = QPushButton("🗑")
             btn_del.setObjectName("DangerBtn")
@@ -307,7 +369,14 @@ class SettingsPage(QWidget):
             lay.addWidget(btn_del)
         return f
 
+    def _enable_sub(self, sid: str):
+        iptv_manager.set_subscription_enabled(sid, True)
+        iptv_manager.set_active_subscription(sid)
+        self._refresh_subs_views()
+        self.subscriptions_changed.emit()
+
     def _activate_sub(self, sid: str):
+        iptv_manager.set_subscription_enabled(sid, True)
         iptv_manager.set_active_subscription(sid)
         self._refresh_subs_views()
         self.subscriptions_changed.emit()
@@ -588,6 +657,8 @@ class SettingsPage(QWidget):
             try:
                 res = iptv_manager.test_subscription(data)
                 note = res.get("note", "")
+                if res.get("recommended_format") and data.get("stream_format", "auto") == "auto":
+                    data["stream_format"] = res["recommended_format"]
             except Exception as exc:
                 # Allow saving M3U/Xtream if server is temporarily offline, while surfacing error note if strict
                 if data["kind"] in ("xtream", "m3u_url", "stalker", "m3u_file"):
@@ -609,39 +680,169 @@ class SettingsPage(QWidget):
 
         self._sig_s = run_async(task, on_ok, on_err)
 
-    # ── Page 3: Theme, Glass & Language ──────────────────────────────────
+    # ── Page 3: Language & Refresh ────────────────────────────────────────
     def _build_playback_page(self) -> QWidget:
         w = QWidget()
         grid = QGridLayout(w)
         grid.setSpacing(12)
         grid.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        self.card_btn_style = SettingsCard("palette", i18n.t("btn_style_title"), "")
-        self.card_btn_style.clicked.connect(self._cycle_button_style)
-        grid.addWidget(self.card_btn_style, 0, 0)
-
-        self.card_glass_mode = SettingsCard("sparkles", i18n.t("glass_mode_title"), "")
-        self.card_glass_mode.clicked.connect(self._cycle_glass_mode)
-        grid.addWidget(self.card_glass_mode, 0, 1)
-
         self.card_lang = SettingsCard("language", i18n.t("set_lang_title"), i18n.t("set_lang_sub"))
         self.card_lang.clicked.connect(self.language_toggled.emit)
-        grid.addWidget(self.card_lang, 1, 0)
+        grid.addWidget(self.card_lang, 0, 0)
 
         self.card_refresh = SettingsCard("refresh", i18n.t("set_refresh_title"), i18n.t("set_refresh_sub"))
         self.card_refresh.clicked.connect(self.refresh_requested.emit)
-        grid.addWidget(self.card_refresh, 1, 1)
-
-        self.sync_theme_labels()
+        grid.addWidget(self.card_refresh, 0, 1)
         return w
 
-    # ── Page 4: Extensions, Repos & Downloads ────────────────────────────
+    # ── Page 4: Channels & Library Display + Backup + Extensions ─────────
     def _build_library_page(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         w = QWidget()
-        grid = QGridLayout(w)
-        grid.setSpacing(12)
-        grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 2, 4, 16)
+        lay.setSpacing(12)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
+        self.lbl_lib_hdr = QLabel(i18n.t("lib_title"))
+        self.lbl_lib_hdr.setStyleSheet("font-size: 16px; font-weight: 800; color: #ffffff;")
+        lay.addWidget(self.lbl_lib_hdr)
+
+        self.lbl_lib_sub = QLabel(i18n.t("lib_sub"))
+        self.lbl_lib_sub.setStyleSheet("font-size: 12px; color: #9aa3b2;")
+        lay.addWidget(self.lbl_lib_sub)
+
+        sep1 = QFrame()
+        sep1.setFixedHeight(1)
+        sep1.setStyleSheet("background: rgba(255,255,255,0.08);")
+        lay.addWidget(sep1)
+
+        form = QGridLayout()
+        form.setSpacing(10)
+
+        self.lbl_iptv_font = QLabel(i18n.t("lib_iptv_font"))
+        self.lbl_iptv_font.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0;")
+        self.combo_iptv_font = QComboBox()
+        self.combo_iptv_font.setObjectName("MorphCombo")
+        self.combo_iptv_font.addItem(i18n.t("size_compact"), "compact")
+        self.combo_iptv_font.addItem(i18n.t("size_normal"), "normal")
+        self.combo_iptv_font.addItem(i18n.t("size_large"), "large")
+        idx_f = self.combo_iptv_font.findData(preferences.get("iptv_font_size", "normal"))
+        if idx_f >= 0:
+            self.combo_iptv_font.setCurrentIndex(idx_f)
+        self.combo_iptv_font.currentIndexChanged.connect(self._on_library_pref_changed)
+
+        self.lbl_iptv_font_hint = QLabel(i18n.t("lib_iptv_font_hint"))
+        self.lbl_iptv_font_hint.setStyleSheet("font-size: 11px; color: #9aa3b2;")
+
+        self.lbl_poster_size = QLabel(i18n.t("lib_poster_size"))
+        self.lbl_poster_size.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0;")
+        self.combo_poster_size = QComboBox()
+        self.combo_poster_size.setObjectName("MorphCombo")
+        self.combo_poster_size.addItem(i18n.t("size_compact"), "compact")
+        self.combo_poster_size.addItem(i18n.t("size_comfortable"), "comfortable")
+        self.combo_poster_size.addItem(i18n.t("size_large"), "large")
+        idx_p = self.combo_poster_size.findData(preferences.get("poster_size", "comfortable"))
+        if idx_p >= 0:
+            self.combo_poster_size.setCurrentIndex(idx_p)
+        self.combo_poster_size.currentIndexChanged.connect(self._on_library_pref_changed)
+
+        self.lbl_sort_order = QLabel(i18n.t("lib_sort_order"))
+        self.lbl_sort_order.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0;")
+        self.combo_sort_order = QComboBox()
+        self.combo_sort_order.setObjectName("MorphCombo")
+        self.combo_sort_order.addItem(i18n.t("sort_default"), "default")
+        self.combo_sort_order.addItem(i18n.t("sort_title_az"), "az")
+        self.combo_sort_order.addItem(i18n.t("sort_title_za"), "za")
+        idx_s = self.combo_sort_order.findData(preferences.get("title_sort", "default"))
+        if idx_s >= 0:
+            self.combo_sort_order.setCurrentIndex(idx_s)
+        self.combo_sort_order.currentIndexChanged.connect(self._on_library_pref_changed)
+
+        self.lbl_sidebar_width = QLabel(i18n.t("lib_sidebar_width"))
+        self.lbl_sidebar_width.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0;")
+        self.combo_sidebar_width = QComboBox()
+        self.combo_sidebar_width.setObjectName("MorphCombo")
+        self.combo_sidebar_width.addItem(i18n.t("width_auto"), "auto")
+        self.combo_sidebar_width.addItem(i18n.t("width_220"), "220")
+        self.combo_sidebar_width.addItem(i18n.t("width_270"), "270")
+        self.combo_sidebar_width.addItem(i18n.t("width_330"), "330")
+        self.combo_sidebar_width.addItem(i18n.t("width_390"), "390")
+        idx_w = self.combo_sidebar_width.findData(str(preferences.get("sidebar_width_mode", "auto")))
+        if idx_w >= 0:
+            self.combo_sidebar_width.setCurrentIndex(idx_w)
+        self.combo_sidebar_width.currentIndexChanged.connect(self._on_library_pref_changed)
+
+        self.lbl_cinematic_bg = QLabel(i18n.t("lib_cinematic_bg"))
+        self.lbl_cinematic_bg.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0;")
+        self.combo_cinematic_bg = QComboBox()
+        self.combo_cinematic_bg.setObjectName("MorphCombo")
+        self.combo_cinematic_bg.addItem(i18n.t("cinematic_landscape"), "landscape")
+        self.combo_cinematic_bg.addItem(i18n.t("cinematic_all"), "all")
+        self.combo_cinematic_bg.addItem(i18n.t("cinematic_off"), "off")
+        idx_cbg = self.combo_cinematic_bg.findData(str(preferences.get("cinematic_backgrounds", "landscape")))
+        if idx_cbg >= 0:
+            self.combo_cinematic_bg.setCurrentIndex(idx_cbg)
+        self.combo_cinematic_bg.currentIndexChanged.connect(self._on_library_pref_changed)
+
+        self.chk_reduce_motion = QCheckBox(i18n.t("lib_reduce_motion"))
+        self.chk_reduce_motion.setChecked(bool(preferences.get("reduce_motion", False)))
+        self.chk_reduce_motion.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0; spacing: 8px;")
+        self.chk_reduce_motion.toggled.connect(lambda v: preferences.set("reduce_motion", bool(v)))
+
+        self.chk_ui_sounds = QCheckBox(i18n.t("lib_ui_sounds"))
+        self.chk_ui_sounds.setChecked(bool(preferences.get("ui_sounds", True)))
+        self.chk_ui_sounds.setStyleSheet("font-size: 13px; font-weight: 700; color: #e2e8f0; spacing: 8px;")
+        self.chk_ui_sounds.toggled.connect(lambda v: preferences.set("ui_sounds", bool(v)))
+
+        form.addWidget(self.lbl_iptv_font, 0, 0)
+        form.addWidget(self.combo_iptv_font, 0, 1)
+        form.addWidget(self.lbl_iptv_font_hint, 1, 0, 1, 2)
+        form.addWidget(self.lbl_poster_size, 2, 0)
+        form.addWidget(self.combo_poster_size, 2, 1)
+        form.addWidget(self.lbl_sort_order, 3, 0)
+        form.addWidget(self.combo_sort_order, 3, 1)
+        form.addWidget(self.lbl_sidebar_width, 4, 0)
+        form.addWidget(self.combo_sidebar_width, 4, 1)
+        form.addWidget(self.lbl_cinematic_bg, 5, 0)
+        form.addWidget(self.combo_cinematic_bg, 5, 1)
+        form.addWidget(self.chk_reduce_motion, 6, 0, 1, 2)
+        form.addWidget(self.chk_ui_sounds, 7, 0, 1, 2)
+        lay.addLayout(form)
+
+        sep2 = QFrame()
+        sep2.setFixedHeight(1)
+        sep2.setStyleSheet("background: rgba(255,255,255,0.08); margin-top: 6px;")
+        lay.addWidget(sep2)
+
+        self.lbl_backup_hdr = QLabel(i18n.t("lib_backup_title"))
+        self.lbl_backup_hdr.setStyleSheet("font-size: 14.5px; font-weight: 800; color: #ffffff; margin-top: 4px;")
+        lay.addWidget(self.lbl_backup_hdr)
+
+        self.lbl_backup_hint = QLabel(i18n.t("lib_backup_hint"))
+        self.lbl_backup_hint.setWordWrap(True)
+        self.lbl_backup_hint.setStyleSheet("font-size: 12px; color: #9aa3b2;")
+        lay.addWidget(self.lbl_backup_hint)
+
+        self.btn_export_data = QPushButton(i18n.t("lib_export_btn"))
+        self.btn_export_data.setObjectName("BackBtn")
+        self.btn_export_data.setFixedHeight(42)
+        self.btn_export_data.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export_data.clicked.connect(self._export_backup)
+        lay.addWidget(self.btn_export_data)
+
+        self.btn_import_data = QPushButton(i18n.t("lib_import_btn"))
+        self.btn_import_data.setObjectName("BackBtn")
+        self.btn_import_data.setFixedHeight(42)
+        self.btn_import_data.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_import_data.clicked.connect(self._import_backup)
+        lay.addWidget(self.btn_import_data)
+
+        grid = QGridLayout()
+        grid.setSpacing(12)
         self.card_ext_open = SettingsCard("extensions", i18n.t("extensions"), i18n.t("ext_repo_add"))
         self.card_ext_open.clicked.connect(self.open_extensions_requested.emit)
         grid.addWidget(self.card_ext_open, 0, 0, 1, 2)
@@ -653,7 +854,65 @@ class SettingsPage(QWidget):
         self.card_downloads = SettingsCard("download", i18n.t("downloads"), i18n.t("set_dl_mgr_sub"))
         self.card_downloads.clicked.connect(self.open_downloads_requested.emit)
         grid.addWidget(self.card_downloads, 1, 1)
-        return w
+        lay.addLayout(grid)
+
+        scroll.setWidget(w)
+        return scroll
+
+    def _on_library_pref_changed(self):
+        f = self.combo_iptv_font.currentData() or "normal"
+        p = self.combo_poster_size.currentData() or "comfortable"
+        s = self.combo_sort_order.currentData() or "default"
+        w = self.combo_sidebar_width.currentData() or "auto"
+        cbg = self.combo_cinematic_bg.currentData() or "landscape"
+        preferences.set("iptv_font_size", f)
+        preferences.set("poster_size", p)
+        preferences.set("title_sort", s)
+        preferences.set("sidebar_width_mode", w)
+        preferences.set("cinematic_backgrounds", cbg)
+        PosterCard.apply_size_mode(p)
+        self.library_display_changed.emit()
+
+    def _export_backup(self):
+        fp, _ = QFileDialog.getSaveFileName(
+            self, i18n.t("lib_export_btn"), str(Path.home() / "moozatv_backup.json"), "JSON Backup (*.json)"
+        )
+        if not fp:
+            return
+        data_dir = get_app_data_dir()
+        bundle = {}
+        for fname in ("preferences.json", "favorites.json", "history.json", "iptv_subscriptions.json", "custom_sources.json"):
+            p = data_dir / fname
+            if p.is_file():
+                try:
+                    bundle[fname] = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+        Path(fp).write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+        QMessageBox.information(self, i18n.t("lib_title"), i18n.t("lib_export_done", path=fp))
+
+    def _import_backup(self):
+        fp, _ = QFileDialog.getOpenFileName(
+            self, i18n.t("lib_import_btn"), str(Path.home()), "JSON Backup (*.json)"
+        )
+        if not fp:
+            return
+        try:
+            bundle = json.loads(Path(fp).read_text(encoding="utf-8"))
+            if not isinstance(bundle, dict):
+                raise ValueError("Invalid backup format")
+            data_dir = get_app_data_dir()
+            for fname in ("preferences.json", "favorites.json", "history.json", "iptv_subscriptions.json", "custom_sources.json"):
+                if fname in bundle:
+                    (data_dir / fname).write_text(json.dumps(bundle[fname], ensure_ascii=False, indent=2), encoding="utf-8")
+            iptv_manager._load()
+            iptv_manager.clear_runtime_cache()
+            self._refresh_subs_views()
+            self.subscriptions_changed.emit()
+            self.library_display_changed.emit()
+            QMessageBox.information(self, i18n.t("lib_title"), i18n.t("lib_import_done"))
+        except Exception as e:
+            QMessageBox.warning(self, i18n.t("lib_title"), str(e))
 
     # ── Page 5: App Updates ──────────────────────────────────────────────
     def _build_updates_page(self) -> QWidget:
@@ -661,6 +920,13 @@ class SettingsPage(QWidget):
         lay = QVBoxLayout(w)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop)
         lay.setSpacing(12)
+
+        self.lbl_app_ver_badge = QLabel(f"MOOZATV  •  v{APP_VERSION}")
+        self.lbl_app_ver_badge.setStyleSheet(
+            "background: rgba(16,185,129,0.14); border: 1.5px solid rgba(52,211,153,0.65);"
+            "border-radius: 12px; padding: 10px 16px; color: #6ee7b7; font-size: 14px; font-weight: 900;"
+        )
+        lay.addWidget(self.lbl_app_ver_badge)
 
         self.card_check_update = SettingsCard(
             "refresh",
@@ -692,25 +958,6 @@ class SettingsPage(QWidget):
         return w
 
     # ── Helpers & Compatibility API ──────────────────────────────────────
-    def sync_theme_labels(self):
-        bs = preferences.button_style
-        bs_map = {"aero": i18n.t("style_aero"), "capsule": i18n.t("style_capsule"), "neon": i18n.t("style_neon")}
-        self.card_btn_style.sub_lbl.setText(i18n.t("btn_style_sub", style=bs_map.get(bs, bs)))
-
-        gm = preferences.glass_mode
-        gm_map = {"acrylic": i18n.t("glass_acrylic"), "mica": i18n.t("glass_mica"), "solid": i18n.t("glass_solid")}
-        self.card_glass_mode.sub_lbl.setText(i18n.t("glass_mode_sub", mode=gm_map.get(gm, gm)))
-
-    def _cycle_button_style(self):
-        new_style = preferences.cycle_button_style()
-        self.sync_theme_labels()
-        self.button_style_changed.emit(new_style)
-
-    def _cycle_glass_mode(self):
-        new_mode = preferences.cycle_glass_mode()
-        self.sync_theme_labels()
-        self.glass_mode_changed.emit(new_mode)
-
     def _clear_history(self):
         for r in list(watch_history.get_recent(200)):
             watch_history.remove(str(r.get("id") or ""))
@@ -772,9 +1019,6 @@ class SettingsPage(QWidget):
         self.btn_cancel_sub.setText(i18n.t("cancel"))
         self.btn_test_sub.setText(i18n.t("iptv_test_btn"))
         self.btn_save_sub.setText(i18n.t("iptv_save_btn"))
-        self.card_btn_style.title_lbl.setText(i18n.t("btn_style_title"))
-        self.card_glass_mode.title_lbl.setText(i18n.t("glass_mode_title"))
-        self.sync_theme_labels()
         self.card_lang.title_lbl.setText(i18n.t("set_lang_title"))
         self.card_lang.sub_lbl.setText(i18n.t("set_lang_sub"))
         self.card_refresh.title_lbl.setText(i18n.t("set_refresh_title"))
@@ -792,4 +1036,22 @@ class SettingsPage(QWidget):
         self.card_instapay.sub_lbl.setText(i18n.t("instapay_sub"))
         self.card_ext_open.title_lbl.setText(i18n.t("extensions"))
         self.card_ext_open.sub_lbl.setText(i18n.t("ext_repo_add"))
+        self.lbl_lib_hdr.setText(i18n.t("lib_title"))
+        self.lbl_lib_sub.setText(i18n.t("lib_sub"))
+        self.lbl_iptv_font.setText(i18n.t("lib_iptv_font"))
+        self.lbl_iptv_font_hint.setText(i18n.t("lib_iptv_font_hint"))
+        self.lbl_poster_size.setText(i18n.t("lib_poster_size"))
+        self.lbl_sort_order.setText(i18n.t("lib_sort_order"))
+        self.lbl_sidebar_width.setText(i18n.t("lib_sidebar_width"))
+        self.lbl_cinematic_bg.setText(i18n.t("lib_cinematic_bg"))
+        self.combo_cinematic_bg.setItemText(0, i18n.t("cinematic_landscape"))
+        self.combo_cinematic_bg.setItemText(1, i18n.t("cinematic_all"))
+        self.combo_cinematic_bg.setItemText(2, i18n.t("cinematic_off"))
+        self.chk_reduce_motion.setText(i18n.t("lib_reduce_motion"))
+        self.chk_ui_sounds.setText(i18n.t("lib_ui_sounds"))
+        self.lbl_backup_hdr.setText(i18n.t("lib_backup_title"))
+        self.lbl_backup_hint.setText(i18n.t("lib_backup_hint"))
+        self.btn_export_data.setText(i18n.t("lib_export_btn"))
+        self.btn_import_data.setText(i18n.t("lib_import_btn"))
+        self.btn_subs_fav_only.setText(i18n.t("fav_providers_only"))
         self._refresh_subs_views()

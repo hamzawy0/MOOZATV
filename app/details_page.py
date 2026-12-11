@@ -16,8 +16,8 @@ import re
 import urllib.parse
 import urllib.request
 
-from PySide6.QtCore import Qt, Signal, QSize, QObject
-from PySide6.QtGui import QImage, QPixmap, QPainter, QLinearGradient, QColor, QFont, QPainterPath
+from PySide6.QtCore import Qt, Signal, QSize, QObject, QUrl
+from PySide6.QtGui import QImage, QPixmap, QPainter, QLinearGradient, QColor, QFont, QPainterPath, QDesktopServices
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QLineEdit, QScrollArea, QFrame, QProgressBar, QSizePolicy,
@@ -175,7 +175,7 @@ def _fetch_json_url(url: str, timeout: float = 4.0) -> object:
 
 
 def enrich_public_metadata(title: str, item_type: str = "movie") -> dict:
-    """Query free public TVMaze / Stremio Cinemeta APIs for Cast headshots, Rating & Genres."""
+    """Query free public TVMaze / Stremio Cinemeta APIs for Cast headshots, Plot, Director, Rating, Trailer & Backdrop."""
     q = _clean_lookup_title(title)
     if len(q) < 2:
         return {}
@@ -183,44 +183,54 @@ def enrich_public_metadata(title: str, item_type: str = "movie") -> dict:
     if ck in _ENRICH_CACHE:
         return _ENRICH_CACHE[ck]
 
-    result: dict = {"cast": [], "genres": [], "imdbRating": "", "year": "", "runtime": "", "director": []}
+    result: dict = {
+        "cast": [], "genres": [], "imdbRating": "", "year": "",
+        "runtime": "", "director": [], "description": "", "background": "", "trailer": "",
+    }
 
-    # 1. Try TVMaze for series/shows (gives real actor headshot photos + character names!)
-    if item_type in ("series", "anime", "tv") or True:
+    # 1. Try TVMaze for series/shows (gives real actor headshot photos + character names + plot!)
+    if item_type in ("series", "anime", "tv"):
         try:
             u = f"https://api.tvmaze.com/singlesearch/shows?q={urllib.parse.quote(q)}&embed=cast"
             data = _fetch_json_url(u, timeout=3.8)
             if isinstance(data, dict) and data.get("name"):
-                # Verify reasonable title overlap if query has Latin chars
                 q_lat = re.sub(r"[^a-z0-9]", "", q.lower())
                 d_lat = re.sub(r"[^a-z0-9]", "", str(data.get("name", "")).lower())
                 if (not q_lat) or (q_lat in d_lat or d_lat in q_lat):
-                    if item_type != "movie":
-                        rating = (data.get("rating") or {}).get("average")
-                        if rating:
-                            result["imdbRating"] = str(rating)
-                        if data.get("genres"):
-                            result["genres"] = list(data["genres"])
-                        if data.get("premiered"):
-                            result["year"] = str(data["premiered"])[:4]
-                        if data.get("runtime"):
-                            result["runtime"] = f"{data['runtime']} min"
-                        emb_cast = ((data.get("_embedded") or {}).get("cast")) or []
-                        for c in emb_cast[:16]:
-                            person = c.get("person") or {}
-                            char = c.get("character") or {}
-                            img = (person.get("image") or {}).get("medium") or (person.get("image") or {}).get("original") or ""
-                            if person.get("name"):
-                                result["cast"].append({
-                                    "name": str(person["name"]),
-                                    "role": str(char.get("name") or ""),
-                                    "photo": str(img),
-                                })
+                    rating = (data.get("rating") or {}).get("average")
+                    if rating:
+                        result["imdbRating"] = str(rating)
+                    if data.get("genres"):
+                        result["genres"] = list(data["genres"])
+                    if data.get("premiered"):
+                        result["year"] = str(data["premiered"])[:4]
+                    if data.get("runtime"):
+                        result["runtime"] = f"{data['runtime']} min"
+                    if data.get("summary"):
+                        result["description"] = re.sub(r"<[^>]+>", " ", str(data["summary"])).strip()
+                    img_d = data.get("image") or {}
+                    if img_d.get("original"):
+                        result["background"] = str(img_d["original"])
+                    emb_cast = ((data.get("_embedded") or {}).get("cast")) or []
+                    for c in emb_cast[:16]:
+                        person = c.get("person") or {}
+                        char = c.get("character") or {}
+                        img = (person.get("image") or {}).get("medium") or (person.get("image") or {}).get("original") or ""
+                        if person.get("name"):
+                            result["cast"].append({
+                                "name": str(person["name"]),
+                                "role": str(char.get("name") or ""),
+                                "photo": str(img),
+                            })
         except Exception:
             pass
 
-    # 2. Try Stremio Cinemeta for Movies or if TVMaze had no cast
-    if not result["cast"]:
+    # 2. Query Stremio Cinemeta for Movies or missing metadata (director, synopsis, rating, trailer, backdrop, cast)
+    need_cm = (
+        not result["cast"] or not result["director"] or not result["description"]
+        or not result["imdbRating"] or not result["runtime"] or not result["genres"]
+    )
+    if need_cm:
         ctype = "series" if item_type in ("series", "anime") else "movie"
         try:
             su = f"https://v3-cinemeta.strem.io/catalog/{ctype}/top/search={urllib.parse.quote(q)}.json"
@@ -241,10 +251,22 @@ def enrich_public_metadata(title: str, item_type: str = "movie") -> dict:
                         result["year"] = str(m["releaseInfo"])
                     if m.get("runtime") and not result["runtime"]:
                         result["runtime"] = str(m["runtime"])
-                    if m.get("director"):
-                        result["director"] = [str(d) for d in m["director"] if d]
-                    for actor in (m.get("cast") or [])[:16]:
-                        result["cast"].append({"name": str(actor), "role": "", "photo": ""})
+                    if m.get("description") and not result["description"]:
+                        result["description"] = str(m["description"])
+                    if m.get("background") and not result["background"]:
+                        result["background"] = str(m["background"])
+                    if m.get("director") and not result["director"]:
+                        dval = m["director"]
+                        result["director"] = [str(d) for d in (dval if isinstance(dval, list) else [dval]) if d]
+                    trs = m.get("trailers") or m.get("trailerStreams") or []
+                    if trs and isinstance(trs, list) and not result["trailer"]:
+                        t0 = trs[0] or {}
+                        src = str(t0.get("source") or t0.get("ytId") or "")
+                        if src:
+                            result["trailer"] = src
+                    if not result["cast"]:
+                        for actor in (m.get("cast") or [])[:16]:
+                            result["cast"].append({"name": str(actor), "role": "", "photo": ""})
         except Exception:
             pass
 
@@ -264,13 +286,14 @@ class ActorCard(QFrame):
         self.setFixedSize(122, 152)
         self.setStyleSheet(
             "QFrame#ActorCard {"
-            "  background: rgba(255, 255, 255, 0.055);"
-            "  border: 1px solid rgba(255, 255, 255, 0.12);"
-            "  border-radius: 16px;"
+            "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.12), stop:0.25 rgba(44,50,62,0.62), stop:1 rgba(26,30,39,0.74));"
+            "  border: 1px solid rgba(255, 255, 255, 0.18);"
+            "  border-top: 1px solid rgba(255, 255, 255, 0.30);"
+            "  border-radius: 18px;"
             "}"
             "QFrame#ActorCard:hover {"
-            "  background: rgba(168, 85, 247, 0.14);"
-            "  border: 1px solid rgba(168, 85, 247, 0.55);"
+            "  background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.22), stop:0.3 rgba(66,76,94,0.78), stop:1 rgba(38,44,56,0.86));"
+            "  border: 1.5px solid rgba(255, 255, 255, 0.65);"
             "}"
         )
 
@@ -372,7 +395,13 @@ class _BackdropHeroFrame(QFrame):
             p.fillRect(rect, bg)
 
         p.setClipping(False)
-        p.setPen(QColor(255, 255, 255, 42))
+        # Liquid Glass subtle top-edge specular highlight glaze
+        glaze = QLinearGradient(0, 0, 0, 42)
+        glaze.setColorAt(0.0, QColor(255, 255, 255, 42))
+        glaze.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(rect.adjusted(2, 1, -2, -(rect.height() - 42)), glaze)
+
+        p.setPen(QColor(255, 255, 255, 62))
         p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 22, 22)
         p.end()
 
@@ -384,6 +413,7 @@ class EpisodeCard(QFrame):
     """Rich WATCH IT episode row with large 16:9 thumbnail, bold episode #, Watching Now pill & progress."""
 
     clicked_play = Signal()
+    clicked_download = Signal()
 
     def __init__(self, ep: dict, norm_season: int, ep_num: int, fallback_poster: str = "", is_active: bool = False):
         super().__init__()
@@ -392,12 +422,16 @@ class EpisodeCard(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumHeight(130)
 
-        border_col = "#ffffff" if is_active else "rgba(255, 255, 255, 0.12)"
+        border_col = "#ffffff" if is_active else "rgba(255, 255, 255, 0.16)"
         border_w = "2px" if is_active else "1px"
-        bg_col = "rgba(255,255,255,0.10)" if is_active else "rgba(14, 17, 30, 0.65)"
+        bg_col = (
+            "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.18), stop:1 rgba(48,56,70,0.78))"
+            if is_active
+            else "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.09), stop:0.22 rgba(26,31,42,0.68), stop:1 rgba(16,19,27,0.78))"
+        )
         self.setStyleSheet(
-            f"QFrame#EpisodeCard {{ background: {bg_col}; border: {border_w} solid {border_col}; border-radius: 16px; }}"
-            "QFrame#EpisodeCard:hover { background: rgba(255, 255, 255, 0.12); border: 2px solid rgba(255, 255, 255, 0.85); }"
+            f"QFrame#EpisodeCard {{ background: {bg_col}; border: {border_w} solid {border_col}; border-top: 1px solid rgba(255,255,255,0.28); border-radius: 18px; }}"
+            "QFrame#EpisodeCard:hover { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.18), stop:1 rgba(48,55,68,0.82)); border: 2px solid rgba(255, 255, 255, 0.85); }"
         )
 
         row = QHBoxLayout(self)
@@ -504,6 +538,19 @@ class EpisodeCard(QFrame):
         )
         btn_play.clicked.connect(self.clicked_play.emit)
         right_col.addWidget(btn_play, 0, Qt.AlignmentFlag.AlignCenter)
+
+        btn_ep_dl = QPushButton()
+        btn_ep_dl.setIcon(svg_icon("download", "#eef2f6", 15))
+        btn_ep_dl.setIconSize(QSize(15, 15))
+        btn_ep_dl.setFixedSize(36, 36)
+        btn_ep_dl.setToolTip(i18n.t("download"))
+        btn_ep_dl.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ep_dl.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.22); border-radius: 18px; }"
+            "QPushButton:hover { background: #10b981; border-color: #34d399; }"
+        )
+        btn_ep_dl.clicked.connect(self.clicked_download.emit)
+        right_col.addWidget(btn_ep_dl, 0, Qt.AlignmentFlag.AlignCenter)
         row.addLayout(right_col)
 
     def mousePressEvent(self, event):
@@ -520,7 +567,9 @@ class DetailsPage(QWidget):
 
     back_requested = Signal()
     play_direct_requested = Signal()
+    download_direct_requested = Signal()
     episode_selected = Signal(dict, list, int)  # (ep_dict, ordered_episodes, ep_index)
+    episode_download_requested = Signal(dict)
     favorite_toggled = Signal()
 
     def __init__(self):
@@ -595,15 +644,27 @@ class DetailsPage(QWidget):
 
         # Info Column
         info_col = QVBoxLayout()
-        info_col.setSpacing(12)
+        info_col.setSpacing(11)
         info_col.setAlignment(Qt.AlignmentFlag.AlignTop)
 
+        hdr_meta_row = QHBoxLayout()
+        hdr_meta_row.setContentsMargins(0, 0, 0, 0)
+        hdr_meta_row.setSpacing(12)
         self.det_title = QLabel()
         self.det_title.setWordWrap(True)
         self.det_title.setStyleSheet("font-size: 32px; font-weight: 900; color: #ffffff; background: transparent;")
-        info_col.addWidget(self.det_title)
+        hdr_meta_row.addWidget(self.det_title, 1)
 
-        # Badges Row (Type • Year • Rating • Runtime • Seasons/Episodes)
+        self.det_provider_pill = QLabel("")
+        self.det_provider_pill.setStyleSheet(
+            "background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.24);"
+            "border-radius: 10px; padding: 4px 12px; color: #f1f5f9; font-size: 11.5px; font-weight: 800;"
+        )
+        self.det_provider_pill.hide()
+        hdr_meta_row.addWidget(self.det_provider_pill, 0, Qt.AlignmentFlag.AlignTop)
+        info_col.addLayout(hdr_meta_row)
+
+        # Badges Row (Rating / 10 • Genres • Runtime • Year • Seasons/Episodes)
         self.badges_wrap = QWidget()
         self.badges_lay = QHBoxLayout(self.badges_wrap)
         self.badges_lay.setContentsMargins(0, 0, 0, 0)
@@ -623,37 +684,61 @@ class DetailsPage(QWidget):
         self.det_desc.setWordWrap(True)
         self.det_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.det_desc.setStyleSheet(
-            "font-size: 14.5px; color: #e2e8f0; line-height: 1.55; background: transparent; padding: 2px 0;"
+            "font-size: 14.5px; color: #eef2f8; line-height: 1.55; background: transparent; padding: 2px 0;"
         )
         info_col.addWidget(self.det_desc)
 
+        # Director credit line (just like Morph IPTV card)
+        self.det_director = QLabel("")
+        self.det_director.setWordWrap(True)
+        self.det_director.setStyleSheet(
+            "font-size: 13px; font-weight: 700; color: #cbd5e1; background: transparent;"
+        )
+        self.det_director.hide()
+        info_col.addWidget(self.det_director)
+
         info_col.addSpacing(6)
 
-        # Action Buttons Row (WATCH IT Crisp White Play + Episodes Jump + Add Glass Pill)
+        # Action Buttons Row (Liquid Glass Pills: White Play + Trailer + Episodes + Favorites + Download)
         act_row = QHBoxLayout()
-        act_row.setSpacing(12)
+        act_row.setSpacing(10)
 
-        self.btn_watch = QPushButton(i18n.t("watch_now"))
-        self.btn_watch.setMinimumWidth(210)
-        self.btn_watch.setFixedHeight(48)
+        self.btn_watch = QPushButton(i18n.t("watch_from_start"))
+        self.btn_watch.setMinimumWidth(190)
+        self.btn_watch.setFixedHeight(46)
         self.btn_watch.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_watch.setStyleSheet(
-            "QPushButton { background: #ffffff; border: none; border-radius: 12px;"
-            "padding: 8px 24px; color: #0b0f19; font-size: 14.5px; font-weight: 900; }"
-            "QPushButton:hover { background: #e2e8f0; }"
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #dde6f2);"
+            "border: 1px solid #ffffff; border-radius: 22px;"
+            "padding: 8px 24px; color: #0f172a; font-size: 14px; font-weight: 900; }"
+            "QPushButton:hover { background: #ffffff; }"
         )
         self.btn_watch.clicked.connect(self._on_primary_watch_clicked)
         act_row.addWidget(self.btn_watch)
 
+        self._trailer_url: str = ""
+        self.btn_trailer = QPushButton("▶  " + i18n.t("trailer"))
+        self.btn_trailer.setFixedHeight(46)
+        self.btn_trailer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_trailer.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.18), stop:0.25 rgba(48,55,68,0.72), stop:1 rgba(28,33,43,0.82));"
+            "border: 1px solid rgba(255,255,255,0.26); border-top: 1px solid rgba(255,255,255,0.42);"
+            "border-radius: 22px; padding: 8px 18px; color: #ffffff; font-size: 13.5px; font-weight: 800; }"
+            "QPushButton:hover { background: rgba(239,68,68,0.34); border-color: #f87171; }"
+        )
+        self.btn_trailer.clicked.connect(self._open_trailer)
+        act_row.addWidget(self.btn_trailer)
+
         self.btn_jump_episodes = QPushButton("  " + i18n.t("episodes"))
         self.btn_jump_episodes.setIcon(svg_icon("episodes", "#ffffff", 18))
         self.btn_jump_episodes.setIconSize(QSize(18, 18))
-        self.btn_jump_episodes.setFixedHeight(48)
+        self.btn_jump_episodes.setFixedHeight(46)
         self.btn_jump_episodes.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_jump_episodes.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.24);"
-            "border-radius: 12px; padding: 8px 18px; color: #ffffff; font-size: 13.5px; font-weight: 800; }"
-            "QPushButton:hover { background: rgba(255,255,255,0.24); }"
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.18), stop:0.25 rgba(48,55,68,0.72), stop:1 rgba(28,33,43,0.82));"
+            "border: 1px solid rgba(255,255,255,0.26); border-top: 1px solid rgba(255,255,255,0.42);"
+            "border-radius: 22px; padding: 8px 18px; color: #ffffff; font-size: 13.5px; font-weight: 800; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.26); }"
         )
         self.btn_jump_episodes.clicked.connect(lambda: self.scroll.ensureWidgetVisible(self.episodes_section))
         self.btn_jump_episodes.hide()
@@ -661,10 +746,24 @@ class DetailsPage(QWidget):
 
         self.btn_fav_detail = QPushButton(i18n.t("add_short"))
         self.btn_fav_detail.setMinimumWidth(148)
-        self.btn_fav_detail.setFixedHeight(48)
+        self.btn_fav_detail.setFixedHeight(46)
         self.btn_fav_detail.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_fav_detail.clicked.connect(self._toggle_favorite)
         act_row.addWidget(self.btn_fav_detail)
+
+        self.btn_dl_detail = QPushButton("  " + i18n.t("download").replace("⬇ ", ""))
+        self.btn_dl_detail.setIcon(svg_icon("download", "#ffffff", 18))
+        self.btn_dl_detail.setIconSize(QSize(18, 18))
+        self.btn_dl_detail.setFixedHeight(46)
+        self.btn_dl_detail.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dl_detail.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(52,211,153,0.28), stop:1 rgba(16,185,129,0.20));"
+            "border: 1px solid rgba(52,211,153,0.55); border-top: 1px solid rgba(110,231,183,0.75);"
+            "border-radius: 22px; padding: 8px 18px; color: #ffffff; font-size: 13.5px; font-weight: 800; }"
+            "QPushButton:hover { background: rgba(16,185,129,0.42); border-color: #6ee7b7; }"
+        )
+        self.btn_dl_detail.clicked.connect(self._on_primary_download_clicked)
+        act_row.addWidget(self.btn_dl_detail)
 
         act_row.addStretch(1)
         info_col.addLayout(act_row)
@@ -816,6 +915,16 @@ class DetailsPage(QWidget):
         self.det_desc.setText(desc)
         self.det_type_pill.setText(f"📺  {title}  •  {mtype.upper()}")
 
+        prov_txt = str(merged.get("_sub_name") or merged.get("_provider_name") or "").strip()
+        if prov_txt:
+            self.det_provider_pill.setText(prov_txt)
+            self.det_provider_pill.show()
+        else:
+            self.det_provider_pill.hide()
+
+        self._trailer_url = str(merged.get("trailer") or "")
+        self._sync_director_label(merged)
+
         # Poster + Atmospheric Backdrop
         self.det_poster.setPixmap(QPixmap())
         self.det_poster.setText("🎬" if mtype != "tv" else "📺")
@@ -823,16 +932,7 @@ class DetailsPage(QWidget):
             _bind_async_image(self, self.det_poster, poster_url, 205, 296, 16)
 
         bg_url = str(merged.get("background") or fb.get("background") or poster_url or "")
-        self.hero_card.set_backdrop(media_cache.get_poster_cached(bg_url) if bg_url else None)
-        if bg_url and media_cache.get_poster_cached(bg_url) is None:
-            def _fetch_bg():
-                return media_cache.fetch_poster(bg_url)
-
-            def _apply_bg(d):
-                if tok == self._item_token and d:
-                    self.hero_card.set_backdrop(d)
-
-            self._sig_bg = run_async(_fetch_bg, _apply_bg, lambda _: None)
+        self._load_hero_backdrop(bg_url, tok)
 
         # Episodes & Seasons normalization
         raw_videos = list(merged.get("videos") or [])
@@ -858,7 +958,7 @@ class DetailsPage(QWidget):
         else:
             self.episodes_section.hide()
 
-        # Async Public Enrichment (TVMaze / Cinemeta) for real actor headshots, ratings & genres
+        # Async Public Enrichment (TVMaze / Cinemeta) for plot, director, trailer, headshots, ratings & genres
         if mtype != "tv":
             def bg_enrich():
                 return enrich_public_metadata(title, mtype)
@@ -879,15 +979,69 @@ class DetailsPage(QWidget):
                 if extra.get("genres") and not self._meta.get("genres"):
                     self._meta["genres"] = extra["genres"]
                     changed_badges = True
+                if extra.get("description") and (not self._meta.get("description") or self._meta.get("description") == i18n.t("no_description")):
+                    self._meta["description"] = extra["description"]
+                    self.det_desc.setText(extra["description"])
+                if extra.get("director") and not self._meta.get("director"):
+                    self._meta["director"] = extra["director"]
+                    self._sync_director_label(self._meta)
+                if extra.get("trailer") and not self._trailer_url:
+                    self._trailer_url = extra["trailer"]
+                if extra.get("background") and not self._meta.get("background"):
+                    self._meta["background"] = extra["background"]
+                    self._load_hero_backdrop(extra["background"], tok)
                 if changed_badges:
                     self._render_badges_and_genres(self._meta)
                 if extra.get("cast"):
-                    # Prefer enriched cast when it brings actor photos or when initial cast was empty
                     has_photos = any(c.get("photo") for c in extra["cast"])
                     if has_photos or not self._cast_list:
                         self._set_cast_cards(extra["cast"])
 
             self._sig_enrich = run_async(bg_enrich, on_enriched, lambda _: None)
+
+    def _load_hero_backdrop(self, bg_url: str, tok: int):
+        if not bg_url:
+            self.hero_card.set_backdrop(None)
+            return
+        cached = media_cache.get_poster_cached(bg_url)
+        if cached is not None:
+            self.hero_card.set_backdrop(cached)
+            return
+        self.hero_card.set_backdrop(None)
+
+        def _fetch_bg():
+            return media_cache.fetch_poster(bg_url)
+
+        def _apply_bg(d):
+            if tok == self._item_token and d:
+                self.hero_card.set_backdrop(d)
+
+        self._sig_bg = run_async(_fetch_bg, _apply_bg, lambda _: None)
+
+    def _sync_director_label(self, meta: dict):
+        d_val = meta.get("director") or meta.get("directors") or []
+        if isinstance(d_val, str):
+            d_list = [x.strip() for x in re.split(r"[,/|،]+", d_val) if x.strip()]
+        else:
+            d_list = [str(x).strip() for x in (d_val or []) if str(x).strip()]
+        if d_list:
+            self.det_director.setText(f"{i18n.t('director_label')}  {', '.join(d_list[:3])}")
+            self.det_director.show()
+        else:
+            self.det_director.hide()
+
+    def _open_trailer(self):
+        raw = (self._trailer_url or "").strip()
+        if raw.startswith(("http://", "https://")):
+            url = raw
+        elif raw and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", raw):
+            url = f"https://www.youtube.com/watch?v={raw}"
+        else:
+            t = _clean_lookup_title(str(self._meta.get("name") or ""))
+            y = str(self._meta.get("releaseInfo") or self._meta.get("year") or "")[:4]
+            q = urllib.parse.quote(f"{t} {y} official trailer".strip())
+            url = f"https://www.youtube.com/results?search_query={q}"
+        QDesktopServices.openUrl(QUrl(url))
 
     @staticmethod
     def _extract_meta_cast(meta: dict, desc: str) -> list[dict]:
@@ -927,7 +1081,8 @@ class DetailsPage(QWidget):
 
         rating = str(meta.get("imdbRating") or "").strip()
         if rating and rating.lower() not in ("0", "0.0", "none", "null", "n/a"):
-            self._add_badge(f"★ {rating}", bg="rgba(245, 158, 11, 0.20)", border="#f59e0b", fg="#fde68a")
+            r_disp = f"{rating} / 10" if "/" not in rating else rating
+            self._add_badge(f"★ {r_disp}  {i18n.t('rating_label')}", bg="rgba(245, 158, 11, 0.24)", border="#fbbf24", fg="#fef3c7")
 
         runtime = str(meta.get("runtime") or "").strip()
         if runtime:
@@ -957,11 +1112,11 @@ class DetailsPage(QWidget):
         else:
             self.genres_wrap.hide()
 
-    def _add_badge(self, text: str, bg: str = "rgba(255,255,255,0.09)", border: str = "rgba(255,255,255,0.20)", fg: str = "#e2e8f0"):
+    def _add_badge(self, text: str, bg: str = "rgba(255,255,255,0.12)", border: str = "rgba(255,255,255,0.28)", fg: str = "#f8fafc"):
         b = QLabel(text)
         b.setStyleSheet(
-            f"background: {bg}; border: 1px solid {border}; border-radius: 8px;"
-            f"padding: 4px 10px; color: {fg}; font-size: 12px; font-weight: 800;"
+            f"background: {bg}; border: 1px solid {border}; border-radius: 12px;"
+            f"padding: 4px 12px; color: {fg}; font-size: 12px; font-weight: 800;"
         )
         self.badges_lay.addWidget(b)
 
@@ -1054,6 +1209,12 @@ class DetailsPage(QWidget):
         else:
             self.play_direct_requested.emit()
 
+    def _on_primary_download_clicked(self):
+        if self._ordered_episodes and 0 <= self._target_ep_idx < len(self._ordered_episodes):
+            self.episode_download_requested.emit(self._ordered_episodes[self._target_ep_idx])
+        else:
+            self.download_direct_requested.emit()
+
     def _render_season_tabs(self):
         self._clear_layout(self.season_lay)
         seasons = sorted(self._seasons_map.keys())
@@ -1120,6 +1281,9 @@ class DetailsPage(QWidget):
             card.clicked_play.connect(
                 lambda ep_d=ep, idx=g_idx: self.episode_selected.emit(ep_d, self._ordered_episodes, idx)
             )
+            card.clicked_download.connect(
+                lambda ep_d=ep: self.episode_download_requested.emit(ep_d)
+            )
             self.ep_cards_lay.addWidget(card)
 
     # ══════════════════════════════════════════════════════════════════════
@@ -1131,15 +1295,17 @@ class DetailsPage(QWidget):
         self.btn_fav_detail.setText(i18n.t("favorited_short") if is_fav else i18n.t("add_short"))
         if is_fav:
             self.btn_fav_detail.setStyleSheet(
-                "QPushButton { background: rgba(239, 68, 68, 0.28); border: 1.5px solid #ef4444;"
-                "border-radius: 12px; padding: 8px 20px; color: #fecaca; font-size: 13.5px; font-weight: 800; }"
-                "QPushButton:hover { background: rgba(239, 68, 68, 0.42); }"
+                "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(248,113,113,0.34), stop:1 rgba(239,68,68,0.24));"
+                "border: 1.5px solid #ef4444; border-top: 1px solid #fca5a5;"
+                "border-radius: 22px; padding: 8px 20px; color: #fecaca; font-size: 13.5px; font-weight: 800; }"
+                "QPushButton:hover { background: rgba(239, 68, 68, 0.45); }"
             )
         else:
             self.btn_fav_detail.setStyleSheet(
-                "QPushButton { background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.24);"
-                "border-radius: 12px; padding: 8px 20px; color: #ffffff; font-size: 13.5px; font-weight: 800; }"
-                "QPushButton:hover { background: rgba(255,255,255,0.22); border-color: rgba(255,255,255,0.5); }"
+                "QPushButton { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.18), stop:0.25 rgba(48,55,68,0.72), stop:1 rgba(28,33,43,0.82));"
+                "border: 1px solid rgba(255,255,255,0.26); border-top: 1px solid rgba(255,255,255,0.42);"
+                "border-radius: 22px; padding: 8px 20px; color: #ffffff; font-size: 13.5px; font-weight: 800; }"
+                "QPushButton:hover { background: rgba(255,255,255,0.26); border-color: rgba(255,255,255,0.58); }"
             )
 
     def _toggle_favorite(self):
@@ -1160,6 +1326,7 @@ class DetailsPage(QWidget):
 
     def retranslate(self):
         self.btn_back_browse.setText("←  " + i18n.t("back_to_browse"))
+        self.btn_trailer.setText("▶  " + i18n.t("trailer"))
         self.btn_jump_episodes.setText("  " + i18n.t("episodes"))
         self.lbl_cast_hdr.setText("⭐  " + i18n.t("cast_crew"))
         self.lbl_ep_hdr.setText(i18n.t("episodes"))
@@ -1168,6 +1335,7 @@ class DetailsPage(QWidget):
         self._sync_watch_button()
         self.sync_fav_btn()
         if self._meta:
+            self._sync_director_label(self._meta)
             self._render_badges_and_genres(self._meta)
         if self._ordered_episodes:
             self._render_season_tabs()

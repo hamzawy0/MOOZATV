@@ -24,6 +24,20 @@ class PreferencesManager:
         "pinned_apps": [],
         "skipped_update_version": "",
         "auto_check_updates": True,
+        "iptv_font_size": "normal",
+        "poster_size": "comfortable",
+        "title_sort": "default",
+        "reduce_motion": False,
+        "sidebar_width_mode": "auto",
+        "active_live_source": "",
+        "active_home_source": "all",
+        "active_movies_source": "all",
+        "active_series_source": "all",
+        "live_splitter_sizes": [],
+        "favorite_providers": [],
+        "favorite_teams": [],
+        "cinematic_backgrounds": "all",
+        "ui_sounds": True,
     }
 
     def __init__(self):
@@ -104,32 +118,71 @@ class PreferencesManager:
         return nxt
 
     def is_pinned(self, app_key: str) -> bool:
-        with self._lock:
-            return app_key in (self._data.get("pinned_apps") or [])
+        return self._in_list("pinned_apps", app_key)
 
     def get_pinned(self) -> list[str]:
         with self._lock:
             return list(self._data.get("pinned_apps") or [])
 
     def toggle_pin(self, app_key: str) -> bool:
-        if not app_key:
+        return self._toggle_list("pinned_apps", app_key)
+
+    @staticmethod
+    def normalize_provider_id(pid: str) -> str:
+        s = str(pid or "").strip()
+        if s.startswith("sub_group::"):
+            return "iptv:" + s.split("::", 1)[1]
+        if s.startswith(("iptv:", "cat:")) or s in ("", "all", "free_all"):
+            return s
+        if "::" in s:
+            return "cat:" + s
+        return s
+
+    def is_favorite_provider(self, pid: str) -> bool:
+        npid = self.normalize_provider_id(pid)
+        return bool(npid) and (self._in_list("favorite_providers", npid) or self._in_list("favorite_providers", pid))
+
+    def get_favorite_providers(self) -> list[str]:
+        with self._lock:
+            return list(self._data.get("favorite_providers") or [])
+
+    def toggle_favorite_provider(self, pid: str) -> bool:
+        npid = self.normalize_provider_id(pid)
+        return self._toggle_list("favorite_providers", npid)
+
+    def get_favorite_teams(self) -> list[str]:
+        with self._lock:
+            return list(self._data.get("favorite_teams") or [])
+
+    def is_favorite_team(self, team_key: str) -> bool:
+        return self._in_list("favorite_teams", str(team_key or "").strip())
+
+    def toggle_favorite_team(self, team_key: str) -> bool:
+        return self._toggle_list("favorite_teams", str(team_key or "").strip())
+
+    def _in_list(self, field: str, item: str) -> bool:
+        with self._lock:
+            return item in (self._data.get(field) or [])
+
+    def _toggle_list(self, field: str, item: str) -> bool:
+        if not item:
             return False
         with self._lock:
-            pins = list(self._data.get("pinned_apps") or [])
-            if app_key in pins:
-                pins = [p for p in pins if p != app_key]
-                now_pinned = False
+            items = list(self._data.get(field) or [])
+            if item in items:
+                items = [x for x in items if x != item]
+                added = False
             else:
-                pins.insert(0, app_key)
-                now_pinned = True
-            self._data["pinned_apps"] = pins
+                items.insert(0, item)
+                added = True
+            self._data[field] = items
             self._save()
         for cb in list(self._listeners):
             try:
-                cb("pinned_apps", pins)
+                cb(field, items)
             except Exception:
                 pass
-        return now_pinned
+        return added
 
     def on_change(self, callback):
         self._listeners.append(callback)

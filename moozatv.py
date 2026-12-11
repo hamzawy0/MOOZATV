@@ -67,7 +67,7 @@ def main():
     win = MainWindow()
     if ico_path:
         win.setWindowIcon(QIcon(ico_path))
-    win.show()
+    win.showMaximized()
     win.apply_glass()
 
     sys.exit(app.exec())

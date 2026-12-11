@@ -382,7 +382,9 @@ class CustomSourcesManager:
                 continue
 
             ch_key = CustomSourcesManager._map_yalla_channel(href, ch_txt)
-            sub_info = " • ".join(p for p in [mtime, mstat, ch_txt, league] if p and p != "غير معروف")
+            ch_clean = ch_txt if ch_txt and ch_txt != "غير معروف" else "beIN Sports"
+            b_list = [p.strip() for p in re.split(r"[,/|&+،]+", ch_clean) if p.strip()]
+            sub_info = " • ".join(p for p in [mtime, mstat, ch_clean, league] if p and p != "غير معروف")
             metas.append({
                 "id": f"yalla:{idx}:{ch_key}:{t1}_vs_{t2}",
                 "type": "tv",
@@ -398,14 +400,142 @@ class CustomSourcesManager:
                 "_score": score_raw,
                 "_time": mtime,
                 "_stat": mstat,
-                "_channel": ch_txt if ch_txt != "غير معروف" else "beIN Sports",
+                "_channel": ch_clean,
+                "_broadcasters": b_list,
                 "_commentator": commentator if commentator != "غير معروف" else "",
                 "_league": league if league != "غير معروف" else "",
+                "_league_key": CustomSourcesManager.classify_league_key(league),
             })
+
+        # Enrich with global ESPN Soccer Scoreboard + popular leagues in Egypt & World
+        from concurrent.futures import ThreadPoolExecutor
+
+        league_feeds = [
+            ("all", ""),
+            ("egy.1", "الدوري المصري"),
+            ("caf.champions", "دوري أبطال إفريقيا"),
+            ("uefa.champions", "دوري أبطال أوروبا"),
+            ("eng.1", "الدوري الإنجليزي"),
+            ("esp.1", "الدوري الإسباني"),
+            ("ksa.1", "الدوري السعودي (روشن)"),
+            ("ita.1", "الدوري الإيطالي"),
+            ("ger.1", "الدوري الألماني"),
+            ("fra.1", "الدوري الفرنسي"),
+        ]
+
+        def _fetch_espn_feed(slug_tuple: tuple[str, str]):
+            slug, ar_name = slug_tuple
+            try:
+                er = requests.get(
+                    f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard",
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=5.5,
+                )
+                if er.ok:
+                    return (slug, ar_name, (er.json() or {}).get("events") or [])
+            except Exception:
+                pass
+            return (slug, ar_name, [])
+
+        seen_pairs = {f"{m.get('_team1','').lower()}::{m.get('_team2','').lower()}" for m in metas}
+        espn_results = []
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for res in pool.map(_fetch_espn_feed, league_feeds):
+                espn_results.append(res)
+
+        for slug, ar_label, events in espn_results:
+            for e_idx, ev in enumerate(events):
+                comp = (ev.get("competitions") or [{}])[0]
+                comps = comp.get("competitors") or []
+                if len(comps) < 2:
+                    continue
+                home = next((c for c in comps if c.get("homeAway") == "home"), comps[0])
+                away = next((c for c in comps if c.get("homeAway") == "away"), comps[1])
+                ht = str((home.get("team") or {}).get("displayName") or (home.get("team") or {}).get("shortDisplayName") or "")
+                at = str((away.get("team") or {}).get("displayName") or (away.get("team") or {}).get("shortDisplayName") or "")
+                if not ht or not at:
+                    continue
+                pair_k = f"{ht.lower()}::{at.lower()}"
+                if pair_k in seen_pairs:
+                    continue
+                seen_pairs.add(pair_k)
+
+                b_names: list[str] = []
+                for bc in (comp.get("broadcasts") or []):
+                    for nm in (bc.get("names") or []):
+                        if nm and str(nm).strip() not in b_names:
+                            b_names.append(str(nm).strip())
+                st_type = (comp.get("status") or {}).get("type") or {}
+                state = str(st_type.get("state") or "").lower()
+                is_live_e = (state == "in")
+                detail = str(st_type.get("shortDetail") or ev.get("date") or "")
+                hs = str(home.get("score") or "")
+                aws = str(away.get("score") or "")
+                score_e = f"{hs} - {aws}" if state in ("in", "post") and hs and aws else ""
+                league_slug = ar_label or str((ev.get("season") or {}).get("slug") or "").replace("-", " ").title()
+                if len(league_slug) > 32:
+                    league_slug = league_slug[:30] + "…"
+                lkey = CustomSourcesManager.classify_league_key(league_slug, slug)
+                if not b_names:
+                    default_b = "ON Time Sports 1" if lkey == "egy" else ("SSC 1" if lkey == "spl" else "beIN Sports")
+                    ch_joined = default_b
+                    b_names = [default_b]
+                else:
+                    ch_joined = ", ".join(b_names[:3])
+                blob_e = f"{ht} {at} {league_slug} {ch_joined}".lower()
+                if q and q not in blob_e:
+                    continue
+                ch_key_e = CustomSourcesManager._map_yalla_channel("", ch_joined)
+                disp = f"{'🔴 ' if is_live_e else '⚽ '}{ht} × {at}" + (f" ({score_e})" if score_e else "")
+                metas.append({
+                    "id": f"yalla:{slug}_{e_idx}:{ch_key_e}:{ht}_vs_{at}",
+                    "type": "tv",
+                    "name": disp,
+                    "poster": str((home.get("team") or {}).get("logo") or BEIN_LOGO),
+                    "releaseInfo": detail[:20] or "MATCH",
+                    "description": f"{ht} vs {at} • {league_slug} • {ch_joined}",
+                    "_is_live": is_live_e,
+                    "_team1": ht,
+                    "_team2": at,
+                    "_logo1": str((home.get("team") or {}).get("logo") or BEIN_LOGO),
+                    "_logo2": str((away.get("team") or {}).get("logo") or BEIN_LOGO),
+                    "_score": score_e,
+                    "_time": detail[:16] if not score_e else "",
+                    "_stat": str(st_type.get("description") or ""),
+                    "_channel": ch_joined,
+                    "_broadcasters": b_names,
+                    "_commentator": "",
+                    "_league": league_slug,
+                    "_league_key": lkey,
+                })
 
         # Sort live matches first
         metas.sort(key=lambda m: (0 if m.get("_is_live") else 1))
         return metas
+
+    @staticmethod
+    def classify_league_key(league_name: str, slug: str = "") -> str:
+        """Map Arabic/English competition names & ESPN slugs to canonical popular league keys."""
+        s = f"{slug} {league_name}".lower()
+        if "egy.1" in s or "مصري" in s or "نيل" in s or "كأس مصر" in s or "egypt" in s:
+            return "egy"
+        if "caf." in s or "إفريقيا" in s or "افريقيا" in s or "أفريقيا" in s or "الكونفدرالية" in s or "caf " in s:
+            return "caf"
+        if "uefa.champions" in s or "أبطال أوروبا" in s or "ابطال اوروبا" in s or "champions league" in s:
+            return "ucl"
+        if "eng.1" in s or "إنجليزي" in s or "انجليزي" in s or "premier league" in s:
+            return "epl"
+        if "esp.1" in s or "إسباني" in s or "اسباني" in s or "لا ليجا" in s or "laliga" in s or "la liga" in s:
+            return "laliga"
+        if "ksa.1" in s or "سعودي" in s or "روشن" in s or "saudi" in s:
+            return "spl"
+        if "ita.1" in s or "إيطالي" in s or "ايطالي" in s or "serie a" in s:
+            return "seriea"
+        if "ger.1" in s or "ألماني" in s or "الماني" in s or "bundesliga" in s:
+            return "bundesliga"
+        if "fra.1" in s or "فرنسي" in s or "ligue 1" in s:
+            return "ligue1"
+        return "other"
 
     @staticmethod
     def _map_yalla_channel(href: str, ch_txt: str) -> str:

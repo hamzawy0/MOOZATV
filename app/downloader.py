@@ -18,8 +18,11 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import urllib3
 import requests
 from PySide6.QtCore import QObject, Signal
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 from app.history import get_app_data_dir
 
@@ -249,7 +252,7 @@ class DownloadManager(QObject):
                 req_headers["Range"] = f"bytes={existing_size}-"
 
             try:
-                with requests.get(url, headers=req_headers, stream=True, timeout=25) as r:
+                with requests.get(url, headers=req_headers, stream=True, timeout=25, verify=False) as r:
                     if r.status_code == 416:
                         # Already complete!
                         break
@@ -379,7 +382,7 @@ class DownloadManager(QObject):
             while not stop_ev.is_set():
                 try:
                     t0 = time.time()
-                    r = requests.get(seg_url, headers=headers, timeout=20)
+                    r = requests.get(seg_url, headers=headers, timeout=20, verify=False)
                     r.raise_for_status()
                     data = r.content
                     tmp_seg = seg_file.with_suffix(".tmp")
@@ -439,7 +442,7 @@ class DownloadManager(QObject):
 
     @staticmethod
     def _fetch_hls_segments(url: str, headers: dict) -> tuple[str, list[str]]:
-        r = requests.get(url, headers=headers, timeout=20)
+        r = requests.get(url, headers=headers, timeout=20, verify=False)
         r.raise_for_status()
         text = r.text
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -458,7 +461,7 @@ class DownloadManager(QObject):
                             best_bw = bw
                             best_url = cand
             if best_url:
-                r2 = requests.get(best_url, headers=headers, timeout=20)
+                r2 = requests.get(best_url, headers=headers, timeout=20, verify=False)
                 r2.raise_for_status()
                 url = best_url
                 lines = [ln.strip() for ln in r2.text.splitlines() if ln.strip()]

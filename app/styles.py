@@ -54,25 +54,28 @@ def get_button_tokens(button_style: str = "aero") -> dict[str, str]:
             "sec_hover_border": "1.5px solid #38bdf8",
             "accent_hex": "#38bdf8",
         }
-    # Default: 'aero' — Morph IPTV Graphite Glass (clean slate + crisp white active pill)
+    # Default: 'aero' — Liquid Glass Dark Slate (Apple/Morph specular frost + luminous white active pill)
     return {
-        "radius": "14px",
-        "watch_radius": "18px",
-        "primary_bg": "#eef2f6",
+        "radius": "16px",
+        "watch_radius": "22px",
+        "primary_bg": (
+            "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+            "stop:0 #ffffff, stop:0.65 #eef2f6, stop:1 #dbe3ee)"
+        ),
         "primary_hover": "#ffffff",
-        "primary_fg": "#14171d",
-        "primary_border": "1px solid rgba(255, 255, 255, 0.92)",
+        "primary_fg": "#10141c",
+        "primary_border": "1px solid rgba(255, 255, 255, 0.96)",
         "sec_bg": (
             "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 rgba(48, 54, 65, 0.88), stop:1 rgba(34, 38, 47, 0.92))"
+            "stop:0 rgba(255, 255, 255, 0.16), stop:0.22 rgba(54, 62, 76, 0.72), stop:1 rgba(28, 33, 43, 0.80))"
         ),
         "sec_hover": (
             "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 rgba(62, 70, 84, 0.94), stop:1 rgba(45, 51, 62, 0.96))"
+            "stop:0 rgba(255, 255, 255, 0.28), stop:0.25 rgba(72, 82, 100, 0.82), stop:1 rgba(42, 49, 62, 0.88))"
         ),
-        "sec_border": "1px solid rgba(255, 255, 255, 0.13)",
-        "sec_hover_border": "1px solid rgba(255, 255, 255, 0.48)",
-        "accent_hex": "#e2e8f0",
+        "sec_border": "1px solid rgba(255, 255, 255, 0.22)",
+        "sec_hover_border": "1.5px solid rgba(255, 255, 255, 0.56)",
+        "accent_hex": "#eef2f6",
     }
 
 
@@ -92,10 +95,10 @@ def build_stylesheet(button_style: str = "aero", glass_mode: str = "acrylic") ->
         bar_bg = "rgba(32, 37, 46, 0.68)"
         dock_bg = "rgba(28, 32, 40, 0.62)"
     else:
-        # AeroGlass Acrylic Charcoal Frost (matches Morph IPTV translucent slate feel)
-        central_bg = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(38, 43, 52, 0.78), stop:1 rgba(21, 24, 30, 0.82))"
-        bar_bg = "rgba(30, 34, 42, 0.62)"
-        dock_bg = "rgba(28, 32, 40, 0.52)"
+        # Liquid Glass Acrylic Frost (translucent smoky backdrop + specular rim glow)
+        central_bg = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(34, 40, 50, 0.72), stop:0.35 rgba(24, 28, 36, 0.76), stop:1 rgba(15, 18, 24, 0.82))"
+        bar_bg = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255, 255, 255, 0.10), stop:0.3 rgba(30, 35, 45, 0.62), stop:1 rgba(20, 24, 32, 0.72))"
+        dock_bg = "rgba(26, 30, 39, 0.48)"
 
     return f"""
 /* ─── Base ─────────────────────────────────────────── */
@@ -110,21 +113,26 @@ QWidget {{
 }}
 QWidget#CentralContainer {{
     background: {central_bg};
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-top: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 16px;
 }}
 
-/* ─── Morph Floating Top Navigation Header ─────────── */
+/* ─── Morph Floating Liquid Glass Navigation Header ─ */
 QWidget#TitleBar {{
     background: {bar_bg};
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
     min-height: 60px;
     max-height: 60px;
 }}
 QFrame#MorphNavCapsule {{
-    background: rgba(34, 38, 47, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    border-radius: 22px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 0.16),
+        stop:0.18 rgba(44, 51, 64, 0.74),
+        stop:1 rgba(24, 28, 36, 0.84));
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-top: 1px solid rgba(255, 255, 255, 0.38);
+    border-radius: 23px;
 }}
 QPushButton#TopNavPill {{
     background: transparent;
@@ -221,20 +229,22 @@ QLabel#SidebarHeader {{
     background: transparent;
 }}
 QLineEdit#BridgeInput, QComboBox#MorphCombo {{
-    background: #232730;
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 11px;
-    padding: 9px 13px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.11), stop:0.22 rgba(38,44,54,0.72), stop:1 rgba(28,33,42,0.80));
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-top: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 14px;
+    padding: 9px 14px;
     color: {TEXT_PRIMARY};
     font-size: 13px;
 }}
 QLineEdit#BridgeInput:focus, QComboBox#MorphCombo:focus {{
-    border: 1.5px solid rgba(255, 255, 255, 0.52);
-    background: #282d37;
+    border: 1.5px solid rgba(255, 255, 255, 0.62);
+    background: rgba(48, 56, 70, 0.82);
 }}
 QComboBox#MorphCombo QAbstractItemView {{
-    background: #232730;
-    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(28, 32, 41, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    border-radius: 12px;
     color: #f1f4f9;
     selection-background-color: #eef2f6;
     selection-color: #14171d;
@@ -258,10 +268,11 @@ QListWidget#CatalogList {{
     padding: 4px 6px;
 }}
 QListWidget#CatalogList::item {{
-    background: rgba(37, 42, 51, 0.78);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.09), stop:0.2 rgba(39,45,56,0.68), stop:1 rgba(28,32,40,0.78));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-top: 1px solid rgba(255, 255, 255, 0.24);
     padding: 11px 14px;
-    border-radius: 12px;
+    border-radius: 14px;
     margin: 3px 0;
     color: {TEXT_PRIMARY};
     font-size: 13px;
@@ -274,22 +285,23 @@ QListWidget#CatalogList::item:selected {{
     font-weight: 800;
 }}
 QListWidget#CatalogList::item:hover:!selected {{
-    background: rgba(54, 61, 74, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.24);
+    background: rgba(255, 255, 255, 0.15);
+    border: 1px solid rgba(255, 255, 255, 0.38);
 }}
 
-/* ─── Search Bar ───────────────────────────────────── */
+/* ─── Liquid Glass Search Bar ──────────────────────── */
 QLineEdit#SearchInput {{
-    background: #232730;
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    border-radius: 14px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.11), stop:0.25 rgba(38,44,55,0.68), stop:1 rgba(28,32,41,0.78));
+    border: 1px solid rgba(255, 255, 255, 0.19);
+    border-top: 1px solid rgba(255, 255, 255, 0.30);
+    border-radius: 16px;
     padding: 9px 16px;
     color: {TEXT_PRIMARY};
     font-size: 13px;
 }}
 QLineEdit#SearchInput:focus {{
-    border: 1.5px solid rgba(255, 255, 255, 0.55);
-    background: #292e39;
+    border: 1.5px solid rgba(255, 255, 255, 0.65);
+    background: rgba(50, 58, 72, 0.82);
 }}
 QPushButton#SearchBtn {{
     background: {tok["sec_bg"]};
@@ -314,15 +326,15 @@ QLabel#SectionHeader {{
     background: transparent;
 }}
 
-/* ─── Poster Card (Clean Morph Graphite Card) ──────── */
+/* ─── Poster Card (Frameless at rest; glow wraps image on hover) */
 QFrame#PosterCard {{
-    background: rgba(34, 38, 46, 0.60);
-    border: 1.5px solid rgba(255, 255, 255, 0.07);
-    border-radius: 16px;
+    background: transparent;
+    border: none;
+    border-radius: 14px;
 }}
 QFrame#PosterCard:hover {{
-    border: 2px solid rgba(255, 255, 255, 0.88);
-    background: rgba(52, 58, 70, 0.85);
+    background: transparent;
+    border: none;
 }}
 QLabel#PosterImage {{
     background: #1b1f27;
@@ -332,37 +344,47 @@ QLabel#PosterImage {{
 }}
 QLabel#PosterTitle {{
     font-weight: 700;
-    font-size: 12.5px;
-    color: {TEXT_PRIMARY};
+    font-size: 13px;
+    color: #f1f5f9;
     background: transparent;
 }}
 QLabel#PosterYear {{
-    font-size: 10px;
-    color: {TEXT_SECONDARY};
+    font-size: 10.5px;
+    color: #94a3b8;
     background: transparent;
 }}
 
-/* ─── Smart TV App Tile (App Drawer & Sources Hub) ─── */
-QFrame#AppTileCard {{
-    background: rgba(38, 43, 52, 0.88);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 18px;
-}}
-QFrame#AppTileCard:hover {{
-    background: rgba(56, 63, 76, 0.96);
-    border: 1.5px solid rgba(255, 255, 255, 0.72);
+QFrame#BottomStatusBar {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 rgba(255, 255, 255, 0.09),
+        stop:0.18 rgba(28, 32, 41, 0.78),
+        stop:1 rgba(16, 19, 25, 0.90));
+    border-top: 1px solid rgba(255, 255, 255, 0.20);
 }}
 
-/* ─── Morph Row Cards (Live TV Channels / Settings Tabs) ─── */
+/* ─── Liquid Glass Smart TV App Tile ──────────────── */
+QFrame#AppTileCard {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.13), stop:0.22 rgba(42,48,60,0.72), stop:1 rgba(26,31,40,0.82));
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-top: 1px solid rgba(255, 255, 255, 0.30);
+    border-radius: 20px;
+}}
+QFrame#AppTileCard:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.22), stop:0.25 rgba(62,70,86,0.84), stop:1 rgba(38,44,56,0.90));
+    border: 1.5px solid rgba(255, 255, 255, 0.76);
+}}
+
+/* ─── Liquid Glass Row Cards ──────────────────────── */
 QFrame#MorphCard, QPushButton#MorphRowBtn {{
-    background: #252a33;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 12px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.10), stop:0.20 rgba(38,44,54,0.70), stop:1 rgba(26,30,38,0.82));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-top: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 14px;
     color: {TEXT_PRIMARY};
 }}
 QFrame#MorphCard:hover, QPushButton#MorphRowBtn:hover {{
-    background: #2e3440;
-    border: 1px solid rgba(255, 255, 255, 0.34);
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(255,255,255,0.18), stop:0.22 rgba(54,62,76,0.82), stop:1 rgba(36,41,52,0.88));
+    border: 1px solid rgba(255, 255, 255, 0.44);
 }}
 
 /* ─── Details Page ─────────────────────────────────── */

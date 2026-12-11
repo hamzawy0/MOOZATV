@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt, Signal, QSize, QObject
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QLineEdit, QScrollArea, QFrame,
+    QLineEdit, QScrollArea, QFrame, QDialog,
 )
 
 from app.apps_drawer_page import render_yalla_crest_pixmap
@@ -18,6 +18,8 @@ from app.client import run_async
 from app.custom_sources import custom_sources
 from app.i18n import i18n
 from app.icons import svg_icon
+from app.iptv import iptv_manager
+from app.preferences import preferences
 from app.widgets import _round_pixmap
 
 
@@ -57,12 +59,199 @@ def _load_team_crest(owner: QWidget, lbl: QLabel, url: str, sz: int = 44):
     media_cache.poster_pool.submit(task)
 
 
+class _BroadcasterPickerDialog(QDialog):
+    """Smart Multi-Distributor Channel Chooser for a clicked Football Match."""
+
+    def __init__(self, match_meta: dict, channels: list[dict], parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle(i18n.t("m_pick_broadcaster"))
+        self.setMinimumSize(640, 500)
+        self.setModal(True)
+        self.setStyleSheet(
+            "QDialog { background: #191c22; color: #f1f5f9; border: 1px solid rgba(255,255,255,0.16); border-radius: 16px; }"
+        )
+        self._match = match_meta
+        self._all_channels = list(channels)
+        self._matched_only = [c for c in channels if int(c.get("_match_score", 0)) >= 45]
+        self._show_all = (len(self._matched_only) == 0)
+        self.chosen_channel: dict | None = None
+        self.chosen_builtin: bool = False
+        self._build_ui()
+
+    def _build_ui(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(10)
+
+        t1 = self._match.get("_team1") or self._match.get("name", "")
+        t2 = self._match.get("_team2") or ""
+        title_txt = f"{t1}  ×  {t2}" if t2 else t1
+        hdr = QLabel(title_txt)
+        hdr.setWordWrap(True)
+        hdr.setStyleSheet("font-size: 18px; font-weight: 900; color: #ffffff; background: transparent;")
+        lay.addWidget(hdr)
+
+        ch_hint = self._match.get("_channel") or ", ".join(self._match.get("_broadcasters") or []) or "beIN Sports"
+        subs_cnt = len({c.get("_sub_name") for c in self._matched_only if c.get("_sub_name")}) or len({c.get("_sub_name") for c in self._all_channels if c.get("_sub_name")})
+        sub_lbl = QLabel(
+            f"📺 {ch_hint}   •   " + i18n.t("m_pick_sub", count=len(self._matched_only) or len(self._all_channels), subs=max(1, subs_cnt))
+        )
+        sub_lbl.setWordWrap(True)
+        sub_lbl.setStyleSheet("font-size: 12px; color: #94a3b8; background: transparent;")
+        lay.addWidget(sub_lbl)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
+        self.search_in = QLineEdit()
+        self.search_in.setObjectName("SearchInput")
+        self.search_in.setPlaceholderText(i18n.t("m_search_broadcasters"))
+        self.search_in.textChanged.connect(lambda _: self._populate())
+        tools.addWidget(self.search_in, 1)
+
+        self.btn_all_sp = QPushButton(i18n.t("m_show_all_channels"))
+        self.btn_all_sp.setObjectName("TopNavPillActive" if self._show_all else "BackBtn")
+        self.btn_all_sp.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_all_sp.clicked.connect(self._toggle_show_all)
+        tools.addWidget(self.btn_all_sp)
+
+        self.btn_builtin = QPushButton("🌐 " + i18n.t("m_builtin_yalla"))
+        self.btn_builtin.setObjectName("ConnectBtn")
+        self.btn_builtin.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_builtin.clicked.connect(self._pick_builtin)
+        tools.addWidget(self.btn_builtin)
+        lay.addLayout(tools)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.host = QWidget()
+        self.list_lay = QVBoxLayout(self.host)
+        self.list_lay.setContentsMargins(0, 2, 0, 8)
+        self.list_lay.setSpacing(8)
+        self.list_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.scroll.setWidget(self.host)
+        lay.addWidget(self.scroll, 1)
+
+        self._populate()
+
+    def _toggle_show_all(self):
+        self._show_all = not self._show_all
+        self.btn_all_sp.setObjectName("TopNavPillActive" if self._show_all else "BackBtn")
+        self.btn_all_sp.style().unpolish(self.btn_all_sp)
+        self.btn_all_sp.style().polish(self.btn_all_sp)
+        self._populate()
+
+    def _pick_builtin(self):
+        self.chosen_builtin = True
+        self.accept()
+
+    def _pick_channel(self, ch: dict):
+        self.chosen_channel = ch
+        self.accept()
+
+    def _populate(self):
+        while self.list_lay.count():
+            it = self.list_lay.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+        q = self.search_in.text().strip().lower()
+        base = self._all_channels if (self._show_all or q) else self._matched_only
+        rows = [
+            c for c in base
+            if not q or q in f"{c.get('name','')} {c.get('_sub_name','')} {c.get('_quality_tag','')} {c.get('category_name','')}".lower()
+        ]
+        if not rows:
+            lbl = QLabel(i18n.t("matches_empty"))
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl.setStyleSheet("color: #94a3b8; font-size: 13px; padding: 40px;")
+            self.list_lay.addWidget(lbl)
+            return
+
+        q_colors = {
+            "4K": ("#fbbf24", "rgba(251,191,36,0.16)"),
+            "FHD": ("#38bdf8", "rgba(56,189,248,0.16)"),
+            "HD": ("#34d399", "rgba(52,211,153,0.16)"),
+            "SD": ("#cbd5e1", "rgba(255,255,255,0.08)"),
+            "LOW": ("#94a3b8", "rgba(255,255,255,0.06)"),
+        }
+        for ch in rows[:120]:
+            f = QFrame()
+            f.setStyleSheet(
+                "QFrame { background: #252a33; border: 1px solid rgba(255,255,255,0.10); border-radius: 13px; }"
+                "QFrame:hover { background: #2e3440; border: 1.5px solid #eef2f6; }"
+            )
+            rl = QHBoxLayout(f)
+            rl.setContentsMargins(14, 9, 14, 9)
+            rl.setSpacing(10)
+
+            col = QVBoxLayout()
+            col.setSpacing(2)
+            nm = QLabel(str(ch.get("name") or ""))
+            nm.setStyleSheet("font-size: 13.5px; font-weight: 800; color: #ffffff; background: transparent; border: none;")
+            col.addWidget(nm)
+            cat_l = QLabel(str(ch.get("category_name") or ""))
+            cat_l.setStyleSheet("font-size: 11px; color: #94a3b8; background: transparent; border: none;")
+            col.addWidget(cat_l)
+            rl.addLayout(col, 1)
+
+            qt = str(ch.get("_quality_tag") or "LIVE").upper()
+            qc, qbg = q_colors.get(qt, ("#cbd5e1", "rgba(255,255,255,0.08)"))
+            q_badge = QLabel(qt)
+            q_badge.setStyleSheet(
+                f"background: {qbg}; border: 1px solid {qc}; color: {qc}; border-radius: 8px;"
+                "padding: 3px 9px; font-size: 11px; font-weight: 900;"
+            )
+            rl.addWidget(q_badge)
+
+            dist_name = str(ch.get("_sub_name") or "IPTV")
+            d_badge = QLabel(f"📡 {dist_name}")
+            d_badge.setStyleSheet(
+                "background: rgba(16,185,129,0.14); border: 1px solid rgba(52,211,153,0.55); color: #6ee7b7;"
+                "border-radius: 9px; padding: 3px 10px; font-size: 11.5px; font-weight: 800;"
+            )
+            rl.addWidget(d_badge)
+
+            btn_p = QPushButton("▶")
+            btn_p.setFixedSize(36, 34)
+            btn_p.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_p.setStyleSheet(
+                "QPushButton { background: #eef2f6; border: none; border-radius: 17px; color: #14171d; font-size: 13px; font-weight: 900; padding-left: 2px; }"
+                "QPushButton:hover { background: #ffffff; }"
+            )
+            btn_p.clicked.connect(lambda _, c=ch: self._pick_channel(c))
+            rl.addWidget(btn_p)
+            self.list_lay.addWidget(f)
+
+
+_TEAM_ALIASES: dict[str, tuple[str, ...]] = {
+    "الأهلي": ("ahly", "الأهلي", "الاهلي"),
+    "الزمالك": ("zamalek", "الزمالك"),
+    "بيراميدز": ("pyramids", "بيراميدز"),
+    "الإسماعيلي": ("ismaily", "الإسماعيلي", "الاسماعيلي"),
+    "المصري": ("masry", "المصري"),
+    "ريال مدريد": ("real madrid", "ريال مدريد"),
+    "برشلونة": ("barcelona", "برشلونة", "برشلونه"),
+    "ليفربول": ("liverpool", "ليفربول"),
+    "مانشستر سيتي": ("man city", "manchester city", "مانشستر سيتي"),
+    "أرسنال": ("arsenal", "أرسنال", "ارسنال"),
+    "الهلال": ("hilal", "الهلال"),
+    "النصر": ("nassr", "النصر"),
+}
+
+
+def _match_matches_team(blob: str, team_key: str) -> bool:
+    low = blob.lower()
+    aliases = _TEAM_ALIASES.get(team_key, (team_key.lower(),))
+    return any(a in low for a in aliases)
+
+
 class MatchScoreCard(QFrame):
     """Sleek Morph horizontal scoreboard row for a single match."""
 
     watch_clicked = Signal(dict)
 
-    def __init__(self, match_meta: dict):
+    def __init__(self, match_meta: dict, is_fav_team: bool = False):
         super().__init__()
         self.meta = match_meta
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -76,6 +265,14 @@ class MatchScoreCard(QFrame):
                 "  background: #252b34; border: 1.5px solid rgba(16, 185, 129, 0.72); border-radius: 16px;"
                 "}"
                 "QFrame#MatchCard:hover { border: 1.5px solid #6ee7b7; background: #2c333e; }"
+            )
+        elif is_fav_team:
+            self.setStyleSheet(
+                "QFrame#MatchCard {"
+                "  background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 rgba(250,204,21,0.16), stop:0.5 #252a33, stop:1 rgba(250,204,21,0.16));"
+                "  border: 1.5px solid rgba(250,204,21,0.72); border-radius: 16px;"
+                "}"
+                "QFrame#MatchCard:hover { border: 1.5px solid #facc15; background: #2d3340; }"
             )
         else:
             self.setStyleSheet(
@@ -184,24 +381,47 @@ class MatchesPage(QWidget):
     """Morph Graphite Sports Scoreboard hub."""
 
     watch_match = Signal(dict)
+    watch_sports_channel = Signal(dict, list, int)
+
+    _LEAGUE_CHIPS = [
+        ("all", "All Leagues", "كل الدوريات"),
+        ("egy", "Egyptian League", "الدوري المصري"),
+        ("caf", "CAF Champions", "أبطال إفريقيا"),
+        ("ucl", "UCL Europe", "أبطال أوروبا"),
+        ("epl", "Premier League", "الإنجليزي"),
+        ("laliga", "La Liga", "الإسباني"),
+        ("spl", "Saudi Pro", "السعودي"),
+        ("seriea", "Serie A", "الإيطالي"),
+        ("bundesliga", "Bundesliga", "الألماني"),
+    ]
 
     _TEAM_CHIPS = [
-        ("all", "★"),
         ("الأهلي", "الأهلي"),
         ("الزمالك", "الزمالك"),
+        ("بيراميدز", "بيراميدز"),
+        ("الإسماعيلي", "الإسماعيلي"),
+        ("المصري", "المصري"),
         ("ريال مدريد", "Real Madrid"),
         ("برشلونة", "Barcelona"),
         ("ليفربول", "Liverpool"),
+        ("مانشستر سيتي", "Man City"),
         ("أرسنال", "Arsenal"),
+        ("الهلال", "Al Hilal"),
+        ("النصر", "Al Nassr"),
     ]
 
     def __init__(self):
         super().__init__()
         self._matches: list[dict] = []
+        self._sports_channels: list[dict] = []
+        self._view_tab: str = "matches"  # "matches" | "sports_channels"
         self._filter: str = "all"
-        self._team_chip: str = "all"
+        self._league_filter: str = "all"
+        self._fav_teams_only: bool = False
         self._loading: bool = False
+        self._league_btns: dict[str, QPushButton] = {}
         self._team_btns: dict[str, QPushButton] = {}
+        self._tab_btns: dict[str, QPushButton] = {}
         self._build_ui()
 
     def _build_ui(self):
@@ -249,6 +469,14 @@ class MatchesPage(QWidget):
         bar.setSpacing(8)
 
         self._pills: dict[str, QPushButton] = {}
+        for tkey, key in [("m_tab_matches", "matches"), ("m_tab_iptv_sports", "sports_channels")]:
+            tb = QPushButton(i18n.t(tkey))
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.clicked.connect(lambda _, k=key: self._set_view_tab(k))
+            self._tab_btns[key] = tb
+            bar.addWidget(tb)
+
+        bar.addSpacing(6)
         for key, tkey in [
             ("all", "matches_all"),
             ("live", "matches_live"),
@@ -274,17 +502,59 @@ class MatchesPage(QWidget):
         bar.addWidget(self.count_lbl)
         root.addLayout(bar)
 
-        # ── Quick Favorite Teams Chip Strip ─────────────────────────────
-        chips_row = QHBoxLayout()
-        chips_row.setSpacing(8)
+        # ── Popular Egyptian & World Leagues Strip ───────────────────────
+        leagues_scroll = QScrollArea()
+        leagues_scroll.setWidgetResizable(True)
+        leagues_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        leagues_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        leagues_scroll.setFixedHeight(42)
+        lw = QWidget()
+        leagues_row = QHBoxLayout(lw)
+        leagues_row.setContentsMargins(0, 2, 0, 2)
+        leagues_row.setSpacing(7)
+        for lkey, en_lbl, ar_lbl in self._LEAGUE_CHIPS:
+            lb = QPushButton(ar_lbl if i18n.is_rtl else en_lbl)
+            lb.setCursor(Qt.CursorShape.PointingHandCursor)
+            lb.clicked.connect(lambda _, k=lkey: self._set_league_filter(k))
+            self._league_btns[lkey] = lb
+            leagues_row.addWidget(lb)
+        leagues_row.addStretch()
+        leagues_scroll.setWidget(lw)
+        self.leagues_bar_wrap = leagues_scroll
+        root.addWidget(leagues_scroll)
+
+        # ── Multi-Select Favorite Teams Strip (Choose >1 favorite team!) ─
+        fav_bar_wrap = QWidget()
+        fv_lay = QHBoxLayout(fav_bar_wrap)
+        fv_lay.setContentsMargins(0, 0, 0, 0)
+        fv_lay.setSpacing(8)
+
+        self.btn_fav_teams_only = QPushButton(i18n.t("m_my_fav_teams"))
+        self.btn_fav_teams_only.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fav_teams_only.setToolTip(i18n.t("m_pick_fav_teams_hint"))
+        self.btn_fav_teams_only.clicked.connect(self._toggle_fav_teams_only)
+        fv_lay.addWidget(self.btn_fav_teams_only)
+
+        teams_scroll = QScrollArea()
+        teams_scroll.setWidgetResizable(True)
+        teams_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        teams_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        teams_scroll.setFixedHeight(40)
+        tw = QWidget()
+        chips_row = QHBoxLayout(tw)
+        chips_row.setContentsMargins(0, 2, 0, 2)
+        chips_row.setSpacing(7)
         for key, label in self._TEAM_CHIPS:
-            btn = QPushButton(i18n.t("filter_all") if key == "all" else label)
+            btn = QPushButton(label)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _, k=key: self._set_team_chip(k))
+            btn.clicked.connect(lambda _, k=key: self._toggle_favorite_team(k))
             self._team_btns[key] = btn
             chips_row.addWidget(btn)
         chips_row.addStretch()
-        root.addLayout(chips_row)
+        teams_scroll.setWidget(tw)
+        fv_lay.addWidget(teams_scroll, 1)
+        self.teams_bar_wrap = fav_bar_wrap
+        root.addWidget(fav_bar_wrap)
 
         self._style_pills()
 
@@ -319,22 +589,86 @@ class MatchesPage(QWidget):
         return f, v_lbl, t_lbl
 
     def _style_pills(self):
+        for k, b in self._tab_btns.items():
+            b.setObjectName("TopNavPillActive" if k == self._view_tab else "BackBtn")
+            b.style().unpolish(b)
+            b.style().polish(b)
         for k, b in self._pills.items():
             b.setObjectName("TopNavPillActive" if k == self._filter else "BackBtn")
             b.style().unpolish(b)
             b.style().polish(b)
-        for k, b in self._team_btns.items():
-            b.setObjectName("TopNavPillActive" if k == self._team_chip else "BackBtn")
+            b.setVisible(self._view_tab == "matches")
+        self.leagues_bar_wrap.setVisible(self._view_tab == "matches")
+        self.teams_bar_wrap.setVisible(self._view_tab == "matches")
+        for k, b in self._league_btns.items():
+            b.setObjectName("TopNavPillActive" if k == self._league_filter else "BackBtn")
             b.style().unpolish(b)
             b.style().polish(b)
+        favs = set(preferences.get_favorite_teams())
+        self.btn_fav_teams_only.setObjectName("TopNavPillActive" if self._fav_teams_only else "BackBtn")
+        self.btn_fav_teams_only.setText(
+            f"{i18n.t('m_my_fav_teams')} ({len(favs)})" if favs else i18n.t("m_my_fav_teams")
+        )
+        self.btn_fav_teams_only.style().unpolish(self.btn_fav_teams_only)
+        self.btn_fav_teams_only.style().polish(self.btn_fav_teams_only)
+        for key, label in self._TEAM_CHIPS:
+            b = self._team_btns.get(key)
+            if not b:
+                continue
+            disp = key if i18n.is_rtl else label
+            is_on = key in favs
+            b.setText(("★ " if is_on else "☆ ") + disp)
+            if is_on:
+                b.setStyleSheet(
+                    "QPushButton { background: rgba(250,204,21,0.20); border: 1.5px solid #facc15;"
+                    "border-radius: 14px; padding: 5px 12px; color: #fef08a; font-size: 12px; font-weight: 800; }"
+                    "QPushButton:hover { background: rgba(250,204,21,0.32); }"
+                )
+            else:
+                b.setStyleSheet(
+                    "QPushButton { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14);"
+                    "border-radius: 14px; padding: 5px 12px; color: #cbd5e1; font-size: 12px; font-weight: 700; }"
+                    "QPushButton:hover { background: rgba(255,255,255,0.14); color: #ffffff; }"
+                )
+
+    def _set_view_tab(self, tab_key: str):
+        self._view_tab = tab_key
+        self._style_pills()
+        if tab_key == "sports_channels" and not self._sports_channels:
+            self._load_sports_channels()
+        else:
+            self._render_cards()
+
+    def _load_sports_channels(self):
+        self._sig_sp = run_async(
+            iptv_manager.get_sports_channels,
+            lambda chs: (setattr(self, "_sports_channels", chs or []), self._render_cards()),
+            lambda _: self._render_cards(),
+        )
 
     def _set_filter(self, key: str):
         self._filter = key
         self._style_pills()
         self._render_cards()
 
-    def _set_team_chip(self, key: str):
-        self._team_chip = key
+    def _set_league_filter(self, key: str):
+        self._league_filter = key
+        self._style_pills()
+        self._render_cards()
+
+    def _toggle_favorite_team(self, key: str):
+        preferences.toggle_favorite_team(key)
+        if not preferences.get_favorite_teams():
+            self._fav_teams_only = False
+        self._style_pills()
+        self._render_cards()
+
+    def _toggle_fav_teams_only(self):
+        if not preferences.get_favorite_teams():
+            self._fav_teams_only = False
+            self._style_pills()
+            return
+        self._fav_teams_only = not self._fav_teams_only
         self._style_pills()
         self._render_cards()
 
@@ -349,11 +683,16 @@ class MatchesPage(QWidget):
         self.btn_refresh.setEnabled(False)
         self.btn_refresh.setText("  " + i18n.t("refreshing"))
 
-        def on_ok(items: list[dict]):
+        def fetch_all():
+            ms = custom_sources.get_yalla_matches()
+            chs = iptv_manager.get_sports_channels()
+            return (ms or [], chs or [])
+
+        def on_ok(res):
             self._loading = False
             self.btn_refresh.setEnabled(True)
             self.btn_refresh.setText("  " + i18n.t("m_refresh_sched"))
-            self._matches = items or []
+            self._matches, self._sports_channels = res
             self._render_cards()
 
         def on_err(_):
@@ -362,7 +701,7 @@ class MatchesPage(QWidget):
             self.btn_refresh.setText("  " + i18n.t("m_refresh_sched"))
             self._render_cards()
 
-        self._sig = run_async(custom_sources.get_yalla_matches, on_ok, on_err)
+        self._sig = run_async(fetch_all, on_ok, on_err)
 
     def _render_cards(self):
         while self.cards_lay.count():
@@ -379,29 +718,71 @@ class MatchesPage(QWidget):
         self.box_live[1].setText(str(len(self._matches)))
 
         q = self.search_input.text().strip().lower()
-        tc = self._team_chip.lower()
-        filtered: list[dict] = []
+        if self._view_tab == "sports_channels":
+            rows = [
+                c for c in self._sports_channels
+                if not q or q in f"{c.get('name', '')} {c.get('category_name', '')} {c.get('_sub_name', '')}".lower()
+            ]
+            if not rows:
+                lbl = QLabel(i18n.t("loading") if self._loading else i18n.t("matches_empty"))
+                lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                lbl.setStyleSheet("color: #9aa3b2; font-size: 14px; padding: 60px;")
+                self.cards_lay.addWidget(lbl)
+                return
+            for idx, ch in enumerate(rows[:200]):
+                f = QFrame()
+                f.setStyleSheet(
+                    "QFrame { background: #252a33; border: 1px solid rgba(255,255,255,0.09); border-radius: 14px; }"
+                    "QFrame:hover { background: #2d3340; border: 1.5px solid #eef2f6; }"
+                )
+                hl = QHBoxLayout(f)
+                hl.setContentsMargins(16, 10, 16, 10)
+                hl.setSpacing(12)
+                ico = QLabel("⚽")
+                ico.setFixedSize(36, 36)
+                ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                ico.setStyleSheet("background: rgba(255,255,255,0.06); border-radius: 18px; font-size: 16px; border: none;")
+                if ch.get("poster"):
+                    _load_team_crest(f, ico, ch["poster"], 34)
+                hl.addWidget(ico)
+                col = QVBoxLayout()
+                col.setSpacing(2)
+                nm = QLabel(ch.get("name", ""))
+                nm.setStyleSheet("font-size: 14px; font-weight: 800; color: #ffffff; background: transparent; border: none;")
+                sub_t = QLabel(f"{ch.get('_sub_name', '')}  •  {ch.get('category_name', '')}")
+                sub_t.setStyleSheet("font-size: 11.5px; color: #9aa3b2; background: transparent; border: none;")
+                col.addWidget(nm)
+                col.addWidget(sub_t)
+                hl.addLayout(col, 1)
+                bw = QPushButton(i18n.t("watch_match"))
+                bw.setObjectName("ConnectBtn")
+                bw.setCursor(Qt.CursorShape.PointingHandCursor)
+                bw.clicked.connect(lambda _, c=ch, lst=rows[:200], i=idx: self.watch_sports_channel.emit(c, lst, i))
+                hl.addWidget(bw)
+                self.cards_lay.addWidget(f)
+            return
+
+        fav_teams = preferences.get_favorite_teams()
+        from app.custom_sources import CustomSourcesManager
+        filtered: list[tuple[dict, bool]] = []
         for m in self._matches:
             if self._filter == "live" and not m.get("_is_live"):
                 continue
             if self._filter == "upcoming" and m.get("_is_live"):
                 continue
-            blob = f"{m.get('name', '')} {m.get('_team1', '')} {m.get('_team2', '')} {m.get('description', '')}".lower()
-            if tc != "all" and tc not in blob:
-                # also allow common English aliases for Arabic chips
-                alias = {
-                    "الأهلي": ("ahly", "الأهلي"),
-                    "الزمالك": ("zamalek", "الزمالك"),
-                    "ريال مدريد": ("real madrid", "ريال"),
-                    "برشلونة": ("barcelona", "برشلونة"),
-                    "ليفربول": ("liverpool", "ليفربول"),
-                    "أرسنال": ("arsenal", "أرسنال", "ارسنال"),
-                }.get(self._team_chip, (tc,))
-                if not any(a in blob for a in alias):
+            if self._league_filter != "all":
+                lk = m.get("_league_key") or CustomSourcesManager.classify_league_key(str(m.get("_league") or ""))
+                if lk != self._league_filter:
                     continue
-            if q and q not in blob:
+            blob = f"{m.get('name', '')} {m.get('_team1', '')} {m.get('_team2', '')} {m.get('description', '')}".lower()
+            is_fav_m = bool(fav_teams) and any(_match_matches_team(blob, tk) for tk in fav_teams)
+            if self._fav_teams_only and not is_fav_m:
                 continue
-            filtered.append(m)
+            if q and q not in blob and q not in str(m.get("_league") or "").lower():
+                continue
+            filtered.append((m, is_fav_m))
+
+        filtered.sort(key=lambda t: (0 if t[0].get("_is_live") else 1, 0 if t[1] else 1))
 
         if not filtered:
             lbl = QLabel(i18n.t("loading") if self._loading else i18n.t("matches_empty"))
@@ -410,10 +791,30 @@ class MatchesPage(QWidget):
             self.cards_lay.addWidget(lbl)
             return
 
-        for m in filtered:
-            card = MatchScoreCard(m)
-            card.watch_clicked.connect(self.watch_match.emit)
+        for m, is_fav_m in filtered:
+            card = MatchScoreCard(m, is_fav_team=is_fav_m)
+            card.watch_clicked.connect(self._on_match_clicked)
             self.cards_lay.addWidget(card)
+
+    def _on_match_clicked(self, match_meta: dict):
+        hints = match_meta.get("_broadcasters") or ([match_meta["_channel"]] if match_meta.get("_channel") else ["beIN Sports"])
+
+        def resolve_candidates():
+            return iptv_manager.match_broadcasters_across_subs(hints, include_all_sports=True)
+
+        def on_ready(cands: list[dict]):
+            if not cands:
+                self.watch_match.emit(match_meta)
+                return
+            dlg = _BroadcasterPickerDialog(match_meta, cands, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                if dlg.chosen_builtin:
+                    self.watch_match.emit(match_meta)
+                elif dlg.chosen_channel:
+                    idx = next((i for i, c in enumerate(cands) if c.get("id") == dlg.chosen_channel.get("id")), 0)
+                    self.watch_sports_channel.emit(dlg.chosen_channel, cands, idx)
+
+        self._sig_pick = run_async(resolve_candidates, on_ready, lambda _: self.watch_match.emit(match_meta))
 
     def retranslate(self):
         self.title_lbl.setText(i18n.t("matches_title"))
@@ -423,13 +824,17 @@ class MatchesPage(QWidget):
         self.btn_refresh.setText("  " + i18n.t("m_refresh_sched"))
         self.search_input.setPlaceholderText(i18n.t("search_placeholder"))
         self.count_lbl.setText(i18n.t("m_local_times_hint"))
+        for key, tkey in [("matches", "m_tab_matches"), ("sports_channels", "m_tab_iptv_sports")]:
+            if key in self._tab_btns:
+                self._tab_btns[key].setText(i18n.t(tkey))
         for key, tkey in [
             ("all", "matches_all"),
             ("live", "matches_live"),
             ("upcoming", "matches_upcoming"),
         ]:
             self._pills[key].setText(i18n.t(tkey))
-        if "all" in self._team_btns:
-            self._team_btns["all"].setText(i18n.t("filter_all"))
+        for lkey, en_lbl, ar_lbl in self._LEAGUE_CHIPS:
+            if lkey in self._league_btns:
+                self._league_btns[lkey].setText(ar_lbl if i18n.is_rtl else en_lbl)
         self._style_pills()
         self._render_cards()

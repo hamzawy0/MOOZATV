@@ -69,14 +69,32 @@ class BridgeClient:
                 return live
         return b
 
+    def get_cached_manifest(self) -> dict | None:
+        cached = media_cache.get_cached_manifest()
+        if not cached:
+            return None
+        extra_cats = iptv_manager.get_extra_catalogs() + custom_sources.get_extra_catalogs()
+        merged = extra_cats + [
+            c for c in (cached.get("catalogs") or [])
+            if not str(c.get("id", "")).startswith("iptv_sub_")
+            and not custom_sources.is_user_added_catalog(str(c.get("id", "")))
+        ]
+        out = dict(cached)
+        out["catalogs"] = custom_sources.sort_catalogs(merged)
+        return out
+
     def get_manifest(self) -> dict:
         bridge_manifest: dict = {"catalogs": []}
         try:
             r = self.session.get(f"{self._live_base()}/manifest.json", timeout=10)
             r.raise_for_status()
             bridge_manifest = r.json()
+            if bridge_manifest.get("catalogs"):
+                media_cache.set_cached_manifest(bridge_manifest)
         except Exception:
-            pass
+            cached = media_cache.get_cached_manifest()
+            if cached:
+                bridge_manifest = cached
 
         extra_cats = iptv_manager.get_extra_catalogs() + custom_sources.get_extra_catalogs()
         merged = extra_cats + (bridge_manifest.get("catalogs") or [])
@@ -168,6 +186,8 @@ class BridgeClient:
         meta = r.json().get("meta", {})
         if meta:
             media_cache.set_meta(item_type, item_id, meta)
+            if meta.get("imdbRating"):
+                media_cache.patch_item_rating(item_id, str(meta["imdbRating"]))
         return meta
 
     def get_streams(self, item_type: str, item_id: str) -> list:

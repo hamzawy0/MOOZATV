@@ -1,14 +1,14 @@
 """
-MOOZATV — Morph 3-Pane Live TV Screen (Categories • Channels List/Grid • Preview & EPG).
-Combines active IPTV Subscriptions (Xtream / M3U / Stalker) with Free/Custom Live Packs.
+MOOZATV — Morph 3-Pane Live TV Screen (Source Switcher • Resizable/Auto-Fit Categories • Channels List/Grid • Preview & EPG).
+Keeps each IPTV subscription & free source strictly separated via the Source Switcher so channels never mix.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal, QSize, QObject
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import Qt, Signal, QSize, QObject, QTimer
+from PySide6.QtGui import QFontMetrics, QImage, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QLineEdit, QScrollArea, QFrame, QGridLayout,
+    QLineEdit, QScrollArea, QFrame, QGridLayout, QMenu, QStackedWidget, QSizePolicy,
 )
 
 from app.cache import media_cache
@@ -18,30 +18,53 @@ from app.favorites import favorites
 from app.i18n import i18n
 from app.icons import svg_icon
 from app.iptv import iptv_manager
-from app.widgets import _round_pixmap
+from app.player import MPV_AVAILABLE, mpv
+from app.preferences import preferences
+from app.widgets import AutoFitSplitter, fit_sidebar_width, make_clear_search_btn, ActiveProviderCard
 
 
 class _LogoSignal(QObject):
-    loaded = Signal(bytes)
+    loaded = Signal(object)
 
 
-def _load_logo(owner: QWidget, lbl: QLabel, url: str, w: int, h: int, radius: int = 10):
+_LOGO_PIX_CACHE: dict[tuple[str, int, int], QPixmap] = {}
+
+
+def _iptv_font_px() -> int:
+    sz = str(preferences.get("iptv_font_size", "normal"))
+    return 11 if sz == "compact" else (15 if sz == "large" else 13)
+
+
+def _load_logo(owner: QWidget, lbl: QLabel, url: str, w: int, h: int):
     if not url:
         return
-
-    def apply(data: bytes):
-        img = QImage()
-        if img.loadFromData(data) and img.width() >= 4:
-            lbl.setText("")
-            pix = QPixmap.fromImage(img).scaled(
-                w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-            )
-            lbl.setPixmap(pix)
-
-    cached = media_cache.get_poster_cached(url)
-    if cached is not None:
-        apply(cached)
+    ck = (url, w, h)
+    hit = _LOGO_PIX_CACHE.get(ck)
+    if hit is not None:
+        lbl.setText("")
+        lbl.setPixmap(hit)
         return
+    if media_cache.is_bad_url(url):
+        return
+
+    def apply(img_obj):
+        try:
+            if isinstance(img_obj, QImage) and not img_obj.isNull():
+                pix = QPixmap.fromImage(img_obj)
+                if len(_LOGO_PIX_CACHE) > 500:
+                    _LOGO_PIX_CACHE.clear()
+                _LOGO_PIX_CACHE[ck] = pix
+                lbl.setText("")
+                lbl.setPixmap(pix)
+        except RuntimeError:
+            pass
+
+    ram = media_cache.get_poster_ram(url)
+    if ram is not None:
+        img = QImage()
+        if img.loadFromData(ram) and img.width() >= 4:
+            apply(img.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            return
 
     sig = _LogoSignal(owner)
     sig.loaded.connect(apply)
@@ -53,7 +76,11 @@ def _load_logo(owner: QWidget, lbl: QLabel, url: str, w: int, h: int, radius: in
         try:
             d = media_cache.fetch_poster(url)
             if d:
-                sig.loaded.emit(d)
+                img = QImage()
+                if img.loadFromData(d) and img.width() >= 4:
+                    sig.loaded.emit(
+                        img.scaled(w, h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                    )
         except Exception:
             pass
 
@@ -68,21 +95,22 @@ class _CategoryRowBtn(QPushButton):
         self.cat_id = cat_id
         self.raw_title = title
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setMinimumHeight(44)
+        self.setMinimumHeight(42)
         label = f"{title}  ({count_hint})" if count_hint else title
         self.setText(label)
         self.set_selected(False)
 
     def set_selected(self, active: bool):
+        fpx = _iptv_font_px()
         if active:
             self.setStyleSheet(
-                "QPushButton { background: #eef2f6; border: 1.5px solid #ffffff; border-radius: 13px;"
-                "padding: 10px 14px; color: #14171d; font-size: 13px; font-weight: 800; text-align: left; }"
+                f"QPushButton {{ background: #eef2f6; border: 1.5px solid #ffffff; border-radius: 13px;"
+                f"padding: 9px 14px; color: #14171d; font-size: {fpx}px; font-weight: 800; text-align: left; }}"
             )
         else:
             self.setStyleSheet(
-                "QPushButton { background: #252a33; border: 1px solid rgba(255,255,255,0.08); border-radius: 13px;"
-                "padding: 10px 14px; color: #e2e8f0; font-size: 12.5px; font-weight: 700; text-align: left; }"
+                f"QPushButton {{ background: #252a33; border: 1px solid rgba(255,255,255,0.08); border-radius: 13px;"
+                f"padding: 9px 14px; color: #e2e8f0; font-size: {fpx}px; font-weight: 700; text-align: left; }}"
                 "QPushButton:hover { background: #2f3542; border: 1px solid rgba(255,255,255,0.28); color: #ffffff; }"
             )
 
@@ -95,9 +123,11 @@ class _ChannelItemWidget(QFrame):
 
     def __init__(self, ch: dict, grid_mode: bool = False):
         super().__init__()
+        self.setObjectName("ChannelRow")
         self.ch = ch
         self._grid_mode = grid_mode
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        fpx = _iptv_font_px()
 
         if grid_mode:
             self.setFixedHeight(104)
@@ -107,14 +137,14 @@ class _ChannelItemWidget(QFrame):
             logo_lbl = QLabel("📺")
             logo_lbl.setFixedSize(46, 46)
             logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            logo_lbl.setStyleSheet("background: rgba(255,255,255,0.06); border-radius: 10px; font-size: 18px;")
+            logo_lbl.setStyleSheet("background: rgba(255,255,255,0.06); border: none; border-radius: 10px; font-size: 18px;")
             if ch.get("poster"):
                 _load_logo(self, logo_lbl, ch["poster"], 42, 42)
             lay.addWidget(logo_lbl, 0, Qt.AlignmentFlag.AlignCenter)
             nm = QLabel(ch.get("name", ""))
             nm.setAlignment(Qt.AlignmentFlag.AlignCenter)
             nm.setWordWrap(False)
-            nm.setStyleSheet("font-size: 12px; font-weight: 700; color: #f1f4f9; background: transparent;")
+            nm.setStyleSheet(f"font-size: {max(11, fpx - 1)}px; font-weight: 700; color: #f1f4f9; background: transparent; border: none;")
             lay.addWidget(nm)
         else:
             self.setFixedHeight(50)
@@ -124,28 +154,26 @@ class _ChannelItemWidget(QFrame):
             logo_lbl = QLabel("📺")
             logo_lbl.setFixedSize(30, 30)
             logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            logo_lbl.setStyleSheet("background: rgba(255,255,255,0.06); border-radius: 8px; font-size: 14px;")
+            logo_lbl.setStyleSheet("background: rgba(255,255,255,0.06); border: none; border-radius: 8px; font-size: 14px;")
             if ch.get("poster"):
                 _load_logo(self, logo_lbl, ch["poster"], 26, 26)
             lay.addWidget(logo_lbl)
             nm = QLabel(ch.get("name", ""))
-            nm.setStyleSheet("font-size: 13px; font-weight: 700; color: #f1f4f9; background: transparent;")
+            nm.setStyleSheet(f"font-size: {fpx}px; font-weight: 700; color: #f1f4f9; background: transparent; border: none;")
             lay.addWidget(nm, 1)
             cat_badge = QLabel(ch.get("category_name") or ch.get("releaseInfo") or "")
-            cat_badge.setStyleSheet("font-size: 11px; color: #94a3b8; background: transparent;")
+            cat_badge.setStyleSheet("font-size: 11px; color: #94a3b8; background: transparent; border: none;")
             lay.addWidget(cat_badge)
 
         self.set_selected(False)
 
     def set_selected(self, is_sel: bool):
         if is_sel:
-            self.setStyleSheet(
-                "QFrame { background: #333a47; border: 1.5px solid #eef2f6; border-radius: 12px; }"
-            )
+            self.setStyleSheet("QFrame#ChannelRow { background: #333a47; border: 1.5px solid #eef2f6; border-radius: 12px; }")
         else:
             self.setStyleSheet(
-                "QFrame { background: #252a33; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }"
-                "QFrame:hover { background: #2d3340; border: 1px solid rgba(255,255,255,0.28); }"
+                "QFrame#ChannelRow { background: #252a33; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; }"
+                "QFrame#ChannelRow:hover { background: #2d3340; border: 1px solid rgba(255,255,255,0.28); }"
             )
 
     def mousePressEvent(self, ev):
@@ -160,9 +188,9 @@ class _ChannelItemWidget(QFrame):
 
 
 class LiveTVPage(QWidget):
-    """Morph IPTV 3-Pane Live TV Screen."""
+    """Morph IPTV 3-Pane Live TV Screen with Isolated Source Switcher & Resizable QSplitter."""
 
-    watch_channel = Signal(dict, list, int)  # channel_meta, playlist_items, index
+    watch_channel = Signal(dict, list, int)
     open_iptv_settings = Signal()
 
     def __init__(self):
@@ -173,28 +201,59 @@ class LiveTVPage(QWidget):
         self._all_channels: list[dict] = []
         self._filtered_channels: list[dict] = []
         self._active_cat_id: str = "_all"
+        self._active_source_key: str = str(preferences.get("active_live_source", "") or "")
         self._selected_channel: dict | None = None
-        self._view_mode: str = "list"  # "list" | "grid"
+        self._view_mode: str = "list"
         self._sort_az: bool = False
+        self._fav_only: bool = False
+        self._fav_providers_only: bool = False
         self._cat_btns: dict[str, _CategoryRowBtn] = {}
         self._ch_widgets: list[_ChannelItemWidget] = []
         self._load_tok: int = 0
+        self._mini_mpv = None
+        self._mini_playing: bool = False
+        self._mini_muted: bool = False
+        self._mini_fill: bool = False
+        self._mini_streams: list[dict] = []
+        self._mini_stream_idx: int = 0
+        self._mini_tok: int = 0
+        self._mini_start_ts: float = 0.0
+        self._mini_timer = QTimer(self)
+        self._mini_timer.setInterval(900)
+        self._mini_timer.timeout.connect(self._poll_mini_preview)
         self._build_ui()
 
     def _build_ui(self):
-        root = QHBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 14)
-        root.setSpacing(14)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(14, 10, 14, 12)
+        outer.setSpacing(0)
 
-        # ── Column 1: Categories Sidebar (250px) ─────────────────────────
-        cat_panel = QFrame()
-        cat_panel.setFixedWidth(256)
-        cat_panel.setStyleSheet("background: transparent;")
-        cp = QVBoxLayout(cat_panel)
-        cp.setContentsMargins(0, 0, 0, 0)
-        cp.setSpacing(8)
+        self.splitter = AutoFitSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setStyleSheet(
+            "QSplitter::handle { background: rgba(255,255,255,0.05); border-radius: 3px; margin: 6px 2px; }"
+            "QSplitter::handle:hover { background: rgba(255,255,255,0.34); }"
+        )
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
+        self.splitter.handle_double_clicked.connect(lambda _: self.apply_column_sizing(force_auto=True))
 
-        # Smart top categories: Favorites / Recently Added / All Content
+        # ── Column 1: Source Switcher + Auto/Manual Resizable Categories Sidebar ─
+        self.cat_panel = QFrame()
+        self.cat_panel.setMinimumWidth(200)
+        self.cat_panel.setMaximumWidth(480)
+        self.cat_panel.setStyleSheet("background: transparent;")
+        cp = QVBoxLayout(self.cat_panel)
+        cp.setContentsMargins(2, 0, 4, 0)
+        cp.setSpacing(7)
+
+        # Morph Highlighted Active Provider Card
+        self.active_provider_card = ActiveProviderCard()
+        self.active_provider_card.switch_clicked.connect(self._open_source_menu)
+        self.active_provider_card.star_clicked.connect(self._toggle_current_provider_star)
+        self.btn_source_switch = self.active_provider_card.btn_source_switch
+        self.btn_star_source = self.active_provider_card.btn_star
+        cp.addWidget(self.active_provider_card)
+
+        # Fixed smart categories: Favorites / Recently Added / All Content
         self._fixed_cat_ids = ("_fav", "_recent", "_all")
         self.btn_cat_fav = _CategoryRowBtn("_fav", i18n.t("ltv_favorites"))
         self.btn_cat_recent = _CategoryRowBtn("_recent", i18n.t("ltv_recent"))
@@ -226,12 +285,13 @@ class LiveTVPage(QWidget):
         self.btn_add_sub_hint.clicked.connect(self.open_iptv_settings.emit)
         cp.addWidget(self.btn_add_sub_hint)
 
-        root.addWidget(cat_panel)
+        self.splitter.addWidget(self.cat_panel)
 
         # ── Column 2: Channels Search + Sort/Grid/List + Rows ────────────
         mid_panel = QWidget()
+        mid_panel.setMinimumWidth(300)
         mp = QVBoxLayout(mid_panel)
-        mp.setContentsMargins(0, 0, 0, 0)
+        mp.setContentsMargins(6, 0, 6, 0)
         mp.setSpacing(10)
 
         ctrl_row = QHBoxLayout()
@@ -240,8 +300,21 @@ class LiveTVPage(QWidget):
         self.ch_search = QLineEdit()
         self.ch_search.setObjectName("SearchInput")
         self.ch_search.setPlaceholderText(i18n.t("ltv_search_ch"))
-        self.ch_search.textChanged.connect(lambda _: self._render_channels())
+        self._ch_search_timer = QTimer(self)
+        self._ch_search_timer.setSingleShot(True)
+        self._ch_search_timer.setInterval(160)
+        self._ch_search_timer.timeout.connect(self._render_channels)
+        self.ch_search.textChanged.connect(lambda _: self._ch_search_timer.start())
         ctrl_row.addWidget(self.ch_search, 1)
+
+        self.btn_ch_clear = make_clear_search_btn(self.ch_search, self._render_channels)
+        ctrl_row.addWidget(self.btn_ch_clear)
+
+        self.btn_fav_only = QPushButton(i18n.t("fav_only"))
+        self.btn_fav_only.setObjectName("BackBtn")
+        self.btn_fav_only.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fav_only.clicked.connect(self._toggle_fav_only)
+        ctrl_row.addWidget(self.btn_fav_only)
 
         self.btn_sort = QPushButton("⇅ " + i18n.t("ltv_sort"))
         self.btn_sort.setObjectName("BackBtn")
@@ -272,43 +345,129 @@ class LiveTVPage(QWidget):
         self.ch_scroll.setWidget(self.ch_wrap)
         mp.addWidget(self.ch_scroll, 1)
 
-        root.addWidget(mid_panel, 3)
+        self.splitter.addWidget(mid_panel)
 
-        # ── Column 3: Live Preview Box + Channel Info + Watch + EPG ──────
-        preview_panel = QFrame()
-        preview_panel.setFixedWidth(410)
-        preview_panel.setStyleSheet("background: transparent;")
-        pp = QVBoxLayout(preview_panel)
-        pp.setContentsMargins(4, 2, 4, 4)
+        # ── Column 3: Live Preview Box + Info + Watch + EPG ──────────────
+        self.preview_panel = QFrame()
+        self.preview_panel.setMinimumWidth(290)
+        self.preview_panel.setStyleSheet("background: transparent;")
+        pp = QVBoxLayout(self.preview_panel)
+        pp.setContentsMargins(6, 2, 2, 4)
         pp.setSpacing(12)
 
-        # 16:9 Matte Charcoal Preview Screen with centered white Play button
         self.preview_box = QFrame()
-        self.preview_box.setFixedHeight(232)
-        self.preview_box.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_box.setObjectName("MiniPreviewBox")
+        self.preview_box.setMinimumHeight(230)
+        self.preview_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.preview_box.setStyleSheet(
-            "QFrame { background: #14171d; border: 1px solid rgba(255,255,255,0.12); border-radius: 16px; }"
-            "QFrame:hover { border: 1.5px solid rgba(255,255,255,0.55); }"
+            "QFrame#MiniPreviewBox { background: #14171d; border: 1px solid rgba(255,255,255,0.14); border-radius: 16px; }"
+            "QFrame#MiniPreviewBox:hover { border: 1.5px solid rgba(255,255,255,0.45); }"
         )
         pb_lay = QVBoxLayout(self.preview_box)
-        pb_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pb_lay.setContentsMargins(0, 0, 0, 0)
+        pb_lay.setSpacing(0)
+
+        self.preview_stack = QStackedWidget()
+        self.preview_stack.setStyleSheet("background: #0d1016; border-top-left-radius: 15px; border-top-right-radius: 15px;")
+
+        # Page 0: Logo + Inline Preview Play button + Status
+        idle_w = QWidget()
+        idle_w.setStyleSheet("background: transparent;")
+        idle_lay = QVBoxLayout(idle_w)
+        idle_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        idle_lay.setSpacing(8)
         self.preview_logo = QLabel()
-        self.preview_logo.setFixedSize(96, 68)
+        self.preview_logo.setFixedSize(118, 86)
         self.preview_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_logo.setStyleSheet("background: transparent; border: none;")
-        pb_lay.addWidget(self.preview_logo, 0, Qt.AlignmentFlag.AlignCenter)
+        idle_lay.addWidget(self.preview_logo, 0, Qt.AlignmentFlag.AlignCenter)
 
         self.btn_preview_play = QPushButton("▶")
-        self.btn_preview_play.setFixedSize(56, 56)
+        self.btn_preview_play.setFixedSize(50, 50)
         self.btn_preview_play.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_preview_play.setStyleSheet(
-            "QPushButton { background: rgba(255,255,255,0.92); border: none; border-radius: 28px;"
-            "color: #14171d; font-size: 20px; font-weight: 900; padding-left: 3px; }"
+            "QPushButton { background: rgba(255,255,255,0.92); border: none; border-radius: 25px;"
+            "color: #14171d; font-size: 18px; font-weight: 900; padding-left: 3px; }"
             "QPushButton:hover { background: #ffffff; }"
         )
-        self.btn_preview_play.clicked.connect(self._play_selected)
-        pb_lay.addWidget(self.btn_preview_play, 0, Qt.AlignmentFlag.AlignCenter)
-        pp.addWidget(self.preview_box)
+        self.btn_preview_play.clicked.connect(self.toggle_preview)
+        idle_lay.addWidget(self.btn_preview_play, 0, Qt.AlignmentFlag.AlignCenter)
+
+        self.lbl_preview_status = QLabel("")
+        self.lbl_preview_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_preview_status.setStyleSheet("color: #cbd5e1; font-size: 11px; font-weight: 700; background: transparent;")
+        self.lbl_preview_status.hide()
+        idle_lay.addWidget(self.lbl_preview_status, 0, Qt.AlignmentFlag.AlignCenter)
+        self.preview_stack.addWidget(idle_w)
+
+        # Page 1: Native HWND video surface for embedded inline libmpv mini-player
+        self.preview_video = QWidget()
+        self.preview_video.setStyleSheet("background: #000000;")
+        self.preview_video.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
+        self.preview_video.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.preview_stack.addWidget(self.preview_video)
+        pb_lay.addWidget(self.preview_stack, 1)
+
+        # Compact bottom mini-player control strip
+        ctrl_bar = QFrame()
+        ctrl_bar.setFixedHeight(36)
+        ctrl_bar.setStyleSheet(
+            "background: #10131a; border-top: 1px solid rgba(255,255,255,0.08);"
+            "border-bottom-left-radius: 15px; border-bottom-right-radius: 15px;"
+        )
+        mc = QHBoxLayout(ctrl_bar)
+        mc.setContentsMargins(10, 4, 10, 4)
+        mc.setSpacing(6)
+
+        self.btn_mini_play = QPushButton("▶")
+        self.btn_mini_play.setFixedSize(28, 26)
+        self.btn_mini_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mini_play.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.10); border: none; border-radius: 7px; color: #f8fafc; font-size: 12px; font-weight: 900; }"
+            "QPushButton:hover { background: #eef2f6; color: #14171d; }"
+        )
+        self.btn_mini_play.clicked.connect(self.toggle_preview)
+        mc.addWidget(self.btn_mini_play)
+
+        self.btn_mini_mute = QPushButton("🔊")
+        self.btn_mini_mute.setFixedSize(28, 26)
+        self.btn_mini_mute.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mini_mute.setToolTip(i18n.t("mini_mute"))
+        self.btn_mini_mute.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); border: none; border-radius: 7px; color: #f8fafc; font-size: 12px; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.20); }"
+        )
+        self.btn_mini_mute.clicked.connect(self._toggle_mini_mute)
+        mc.addWidget(self.btn_mini_mute)
+
+        self.lbl_mini_live = QLabel("● PREVIEW")
+        self.lbl_mini_live.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-weight: 800; background: transparent; border: none;")
+        mc.addWidget(self.lbl_mini_live, 1)
+
+        self.btn_mini_fill = QPushButton("⊞")
+        self.btn_mini_fill.setFixedSize(28, 26)
+        self.btn_mini_fill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mini_fill.setToolTip("Fill / Fit")
+        self.btn_mini_fill.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); border: none; border-radius: 7px; color: #f8fafc; font-size: 12px; font-weight: 900; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.22); }"
+        )
+        self.btn_mini_fill.clicked.connect(self._toggle_mini_fill)
+        mc.addWidget(self.btn_mini_fill)
+
+        self.btn_mini_fs = QPushButton("⛶")
+        self.btn_mini_fs.setFixedSize(28, 26)
+        self.btn_mini_fs.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mini_fs.setToolTip(i18n.t("mini_expand"))
+        self.btn_mini_fs.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.08); border: none; border-radius: 7px; color: #f8fafc; font-size: 13px; font-weight: 900; }"
+            "QPushButton:hover { background: #eef2f6; color: #14171d; }"
+        )
+        self.btn_mini_fs.clicked.connect(self._play_selected)
+        mc.addWidget(self.btn_mini_fs)
+
+        pb_lay.addWidget(ctrl_bar)
+        pp.addWidget(self.preview_box, 1)
 
         meta_row = QHBoxLayout()
         meta_col = QVBoxLayout()
@@ -358,6 +517,7 @@ class LiveTVPage(QWidget):
 
         self.epg_box = QLabel()
         self.epg_box.setWordWrap(True)
+        self.epg_box.setMaximumHeight(130)
         self.epg_box.setStyleSheet(
             "background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.09);"
             "border-radius: 12px; padding: 10px; color: #cbd5e1; font-size: 12px;"
@@ -365,12 +525,145 @@ class LiveTVPage(QWidget):
         self.epg_box.hide()
         pp.addWidget(self.epg_box)
 
-        pp.addStretch(1)
-        root.addWidget(preview_panel)
+        self.splitter.addWidget(self.preview_panel)
 
+        # Initial / saved column proportions
+        saved_sizes = preferences.get("live_splitter_sizes", [])
+        if isinstance(saved_sizes, list) and len(saved_sizes) == 3 and sum(saved_sizes) > 400:
+            self.splitter.setSizes([int(x) for x in saved_sizes])
+        else:
+            self.splitter.setSizes([270, 620, 410])
+
+        outer.addWidget(self.splitter, 1)
         self._style_view_btns()
         self._style_cat_btns()
+        self._sync_source_btn_label()
 
+    # ── Source Switcher (Strict Separation of Subscriptions & Free Packs) ──
+    def _available_sources(self) -> list[tuple[str, str, dict | None]]:
+        """Return list of (source_key, display_label, meta_obj)."""
+        out: list[tuple[str, str, dict | None]] = []
+        for s in iptv_manager.list_subscriptions():
+            kind = str(s.get("kind", "xtream")).upper()
+            out.append((f"iptv:{s['id']}", f"📡 {s['name']} ({kind})", s))
+
+        free_cats = [
+            c for c in self._bridge_catalogs
+            if not str(c.get("id", "")).startswith("iptv_sub_")
+            and (
+                (c.get("type") or "").lower() in ("tv", "live", "channel")
+                or any(k in str(c.get("id", "")).lower() for k in ("bein", "m3u_", "direct_", "syrialive", "iptv", "tvgarden"))
+            )
+            and str(c.get("id", "")) != "moozatv_yallashoot"
+        ]
+        for c in free_cats:
+            out.append((f"cat:{c.get('type','tv')}::{c.get('id','')}", f"📺 {c.get('name') or c.get('id')}", c))
+        if len(free_cats) > 1:
+            out.append(("free_all", f"🌐 {i18n.t('ltv_free_pack')} ({len(free_cats)})", None))
+        return out
+
+    def _resolve_active_source_key(self) -> str:
+        avail = self._available_sources()
+        valid_keys = {k for k, _, _ in avail}
+        if self._active_source_key in valid_keys:
+            return self._active_source_key
+        sub = iptv_manager.get_active_subscription()
+        if sub and f"iptv:{sub['id']}" in valid_keys:
+            return f"iptv:{sub['id']}"
+        if avail:
+            return avail[0][0]
+        return ""
+
+    def _sync_source_btn_label(self):
+        key = self._resolve_active_source_key()
+        avail = dict((k, lbl) for k, lbl, _ in self._available_sources())
+        raw_lbl = avail.get(key, i18n.t("iptv_none_src"))
+        clean_lbl = raw_lbl.lstrip("📡📺🌐★☆ ").strip()
+        is_star = bool(key) and preferences.is_favorite_provider(key)
+        self.active_provider_card.set_provider_state(clean_lbl, is_starred=is_star, show_star=bool(key))
+
+    def _toggle_current_provider_star(self):
+        key = self._resolve_active_source_key()
+        if key:
+            preferences.toggle_favorite_provider(key)
+            self._sync_source_btn_label()
+
+    def _toggle_fav_providers_filter(self):
+        self._fav_providers_only = not self._fav_providers_only
+
+    def _open_source_menu(self):
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #232730; border: 1px solid rgba(255,255,255,0.20); border-radius: 10px; padding: 6px; }"
+            "QMenu::item { padding: 8px 18px; color: #f1f4f9; border-radius: 7px; font-weight: 700; }"
+            "QMenu::item:selected { background: #eef2f6; color: #14171d; }"
+        )
+        cur = self._resolve_active_source_key()
+        all_sources = self._available_sources()
+        fav_keys = set(preferences.get_favorite_providers())
+
+        act_fav_only = menu.addAction(
+            ("✓  " if self._fav_providers_only else "    ") + i18n.t("fav_providers_only")
+        )
+        act_fav_only.triggered.connect(self._toggle_fav_providers_filter)
+        if cur:
+            is_cur_fav = cur in fav_keys
+            act_star = menu.addAction(f"{'★' if is_cur_fav else '☆'}  {i18n.t('star_provider')}")
+            act_star.triggered.connect(self._toggle_current_provider_star)
+        menu.addSeparator()
+
+        display_sources = [s for s in all_sources if (s[0] in fav_keys)] if self._fav_providers_only else all_sources
+        if self._fav_providers_only and not display_sources:
+            act_empty = menu.addAction(i18n.t("fav_providers_empty"))
+            act_empty.setEnabled(False)
+        for key, lbl, _ in display_sources:
+            mark = "✓  " if key == cur else "    "
+            star = "★ " if key in fav_keys else ""
+            act = menu.addAction(f"{mark}{star}{lbl}")
+            act.triggered.connect(lambda _, k=key: self._select_source(k))
+        menu.addSeparator()
+        act_add = menu.addAction("+  " + i18n.t("iptv_add_tab"))
+        act_add.triggered.connect(self.open_iptv_settings.emit)
+        menu.exec(self.btn_source_switch.mapToGlobal(self.btn_source_switch.rect().bottomLeft()))
+
+    def _select_source(self, source_key: str):
+        self.stop_preview()
+        self._active_source_key = source_key
+        preferences.set("active_live_source", source_key)
+        if source_key.startswith("iptv:"):
+            iptv_manager.set_active_subscription(source_key.split(":", 1)[1])
+        self._active_cat_id = "_all"
+        self._sync_source_btn_label()
+        self.refresh_live_tv(force=False)
+
+    # ── Auto-fit / Configurable Sidebar Column Sizing + Splitter ──────────
+    def _on_splitter_moved(self, _pos: int, _idx: int):
+        preferences.set("live_splitter_sizes", list(self.splitter.sizes()))
+
+    def apply_column_sizing(self, force_auto: bool = False):
+        mode = "auto" if force_auto else str(preferences.get("sidebar_width_mode", "auto"))
+        if mode == "auto":
+            font = self.font()
+            font.setPointSize(max(10, _iptv_font_px() - 1))
+            candidates = [self.btn_source_switch.text()] + [b.text() for b in self._cat_btns.values()]
+            target_w = fit_sidebar_width(candidates, font, min_w=220, max_w=430, pad=56, default_w=265)
+        elif mode.isdigit():
+            target_w = max(200, min(460, int(mode)))
+        else:
+            target_w = 270
+
+        cur = self.splitter.sizes()
+        total = sum(cur) or 1300
+        right_w = cur[2] if len(cur) == 3 and cur[2] >= 290 else 400
+        mid_w = max(320, total - target_w - right_w)
+        self.splitter.setSizes([target_w, mid_w, right_w])
+
+    def refresh_display_layout(self):
+        self._style_cat_btns()
+        self.apply_column_sizing()
+        self._render_channels()
+
+    # ── Styling & Navigation ──────────────────────────────────────────────
     def _style_view_btns(self):
         for mode, btn in (("grid", self.btn_grid), ("list", self.btn_list)):
             act = (mode == self._view_mode)
@@ -381,6 +674,13 @@ class LiveTVPage(QWidget):
     def _style_cat_btns(self):
         for cid, btn in self._cat_btns.items():
             btn.set_selected(cid == self._active_cat_id)
+
+    def _toggle_fav_only(self):
+        self._fav_only = not self._fav_only
+        self.btn_fav_only.setObjectName("TopNavPillActive" if self._fav_only else "BackBtn")
+        self.btn_fav_only.style().unpolish(self.btn_fav_only)
+        self.btn_fav_only.style().polish(self.btn_fav_only)
+        self._render_channels()
 
     def _toggle_sort(self):
         self._sort_az = not self._sort_az
@@ -397,53 +697,63 @@ class LiveTVPage(QWidget):
     def set_data(self, client: BridgeClient | None, catalogs: list[dict], force: bool = False):
         self._client = client
         self._bridge_catalogs = list(catalogs or [])
+        self._sync_source_btn_label()
         self.refresh_live_tv(force=force)
 
     def refresh_live_tv(self, force: bool = False):
         self._load_tok += 1
         tok = self._load_tok
+        src_key = self._resolve_active_source_key()
+        self._sync_source_btn_label()
 
         def fetch():
             cats: list[dict] = []
             channels: list[dict] = []
 
-            # 1. Active IPTV Subscription channels (Xtream / M3U / Stalker)
-            try:
-                icats, ichs = iptv_manager.get_live_data(force=force)
+            if src_key.startswith("iptv:"):
+                sid = src_key.split(":", 1)[1]
+                icats, ichs = iptv_manager.get_live_data(sid, force=force)
                 cats.extend(icats)
                 channels.extend(ichs)
-            except Exception:
-                pass
+                return cats, channels
 
-            # 2. Custom Free / M3U / beIN Packs (fallback + alongside IPTV)
-            live_custom_cats = [
-                c for c in self._bridge_catalogs
-                if not str(c.get("id", "")).startswith("iptv_sub_")
-                and (
-                    (c.get("type") or "").lower() in ("tv", "live", "channel")
-                    or any(k in str(c.get("id", "")).lower() for k in ("bein", "m3u_", "direct_", "syrialive", "iptv", "tvgarden"))
-                )
-                and str(c.get("id", "")) != "moozatv_yallashoot"
-            ]
-            seen_ids = {str(ch.get("id")) for ch in channels}
-            for c in live_custom_cats[:12]:
+            if src_key.startswith("cat:"):
+                rest = src_key[4:]
+                ctype, cid = rest.split("::", 1) if "::" in rest else ("tv", rest)
+                items = []
+                if custom_sources.get_catalog_items(ctype, cid) is not None:
+                    items = custom_sources.get_catalog_items(ctype, cid) or []
+                elif self._client:
+                    items = self._client.get_catalog(ctype, cid, use_cache=not force) or []
+                # Group by releaseInfo / group-title cleanly
+                grp_map: dict[str, str] = {}
+                for it in items:
+                    gname = str(it.get("category_name") or it.get("releaseInfo") or "Live TV")
+                    gid = gname.lower()
+                    grp_map[gid] = gname
+                    entry = dict(it)
+                    entry["category_id"] = gid
+                    entry["category_name"] = gname
+                    channels.append(entry)
+                cats = [{"category_id": k, "category_name": v} for k, v in grp_map.items()]
+                return cats, channels
+
+            # free_all fallback if explicitly selected
+            avail = self._available_sources()
+            for k, _, c in avail:
+                if not k.startswith("cat:") or not c:
+                    continue
                 cid = str(c.get("id", ""))
                 cname = str(c.get("name") or cid)
-                items = []
                 try:
-                    if custom_sources.get_catalog_items(c.get("type", "tv"), cid) is not None:
-                        items = custom_sources.get_catalog_items(c.get("type", "tv"), cid) or []
-                    elif self._client:
-                        items = self._client.get_catalog(c.get("type", "tv"), cid, use_cache=not force) or []
+                    items = custom_sources.get_catalog_items(c.get("type", "tv"), cid)
+                    if items is None and self._client:
+                        items = self._client.get_catalog(c.get("type", "tv"), cid, use_cache=not force)
                 except Exception:
                     items = []
                 if items:
                     cats.append({"category_id": f"src::{cid}", "category_name": cname})
                     for it in items:
-                        iid = str(it.get("id") or "")
-                        if iid in seen_ids:
-                            continue
-                        seen_ids.add(iid)
                         entry = dict(it)
                         entry["category_id"] = f"src::{cid}"
                         entry["category_name"] = cname
@@ -459,9 +769,11 @@ class LiveTVPage(QWidget):
             self._rebuild_category_list()
             if self._active_cat_id not in self._cat_btns:
                 self._active_cat_id = cats[0]["category_id"] if cats else "_all"
-            elif self._active_cat_id == "_all" and cats and iptv_manager.get_active_subscription():
+            elif self._active_cat_id == "_all" and cats and src_key.startswith("iptv:"):
                 self._active_cat_id = cats[0]["category_id"]
             self._style_cat_btns()
+            if str(preferences.get("sidebar_width_mode", "auto")) == "auto":
+                self.apply_column_sizing()
             self._render_channels()
 
         self._sig = run_async(fetch, on_ok, lambda _: None)
@@ -504,9 +816,9 @@ class LiveTVPage(QWidget):
 
         cid = self._active_cat_id
         q = self.ch_search.text().strip().lower()
+        fav_ids = {str(f.get("id")) for f in favorites.get_all()}
 
         if cid == "_fav":
-            fav_ids = {str(f.get("id")) for f in favorites.get_all()}
             rows = [ch for ch in self._all_channels if str(ch.get("id")) in fav_ids]
         elif cid == "_recent":
             rows = sorted(self._all_channels, key=lambda x: int(x.get("added") or 0), reverse=True)[:120]
@@ -515,22 +827,32 @@ class LiveTVPage(QWidget):
         else:
             rows = [ch for ch in self._all_channels if str(ch.get("category_id") or "") == cid]
 
+        if self._fav_only:
+            rows = [ch for ch in rows if str(ch.get("id")) in fav_ids]
         if q:
             rows = [ch for ch in rows if q in str(ch.get("name") or "").lower()]
-        if self._sort_az:
+        sort_pref = str(preferences.get("title_sort", "default"))
+        if self._sort_az or sort_pref == "az":
             rows = sorted(rows, key=lambda x: str(x.get("name") or "").lower())
+        elif sort_pref == "za":
+            rows = sorted(rows, key=lambda x: str(x.get("name") or "").lower(), reverse=True)
 
-        # Cap visible widgets cleanly for crisp FPS; search narrows full pool
-        visible_rows = rows[:260]
+        self._style_cat_btns()
+
+        visible_rows = rows[:160]
         self._filtered_channels = visible_rows
 
         cols = 3 if self._view_mode == "grid" else 1
-        for idx, ch in enumerate(visible_rows):
-            w = _ChannelItemWidget(ch, grid_mode=(self._view_mode == "grid"))
-            w.selected.connect(self._on_channel_selected)
-            w.activated.connect(self._on_channel_activated)
-            self._ch_widgets.append(w)
-            self.ch_grid.addWidget(w, idx // cols, idx % cols)
+        self.ch_wrap.setUpdatesEnabled(False)
+        try:
+            for idx, ch in enumerate(visible_rows):
+                w = _ChannelItemWidget(ch, grid_mode=(self._view_mode == "grid"))
+                w.selected.connect(self._on_channel_selected)
+                w.activated.connect(self._on_channel_activated)
+                self._ch_widgets.append(w)
+                self.ch_grid.addWidget(w, idx // cols, idx % cols)
+        finally:
+            self.ch_wrap.setUpdatesEnabled(True)
 
         if visible_rows:
             cur_id = self._selected_channel.get("id") if self._selected_channel else None
@@ -544,6 +866,7 @@ class LiveTVPage(QWidget):
             self.epg_box.hide()
 
     def _on_channel_selected(self, ch: dict):
+        was_id = self._selected_channel.get("id") if self._selected_channel else None
         self._selected_channel = ch
         sel_id = ch.get("id")
         for w in self._ch_widgets:
@@ -553,8 +876,11 @@ class LiveTVPage(QWidget):
         self.epg_box.hide()
         self.preview_logo.clear()
         if ch.get("poster"):
-            _load_logo(self, self.preview_logo, ch["poster"], 92, 64)
+            _load_logo(self, self.preview_logo, ch["poster"], 114, 82)
         self._sync_fav_btn()
+        if sel_id != was_id:
+            # Always stop any playing preview immediately when switching to another channel
+            self.stop_preview()
 
     def _on_channel_activated(self, ch: dict):
         self._on_channel_selected(ch)
@@ -563,11 +889,192 @@ class LiveTVPage(QWidget):
     def _play_selected(self):
         if not self._selected_channel:
             return
+        self.stop_preview()
         idx = next(
             (i for i, c in enumerate(self._filtered_channels) if c.get("id") == self._selected_channel.get("id")),
             0,
         )
         self.watch_channel.emit(self._selected_channel, self._filtered_channels, idx)
+
+    # ── Inline Embedded Mini-Player ────────────────────────────────────────
+    def _ensure_mini_mpv(self) -> bool:
+        if self._mini_mpv is not None:
+            return True
+        if not MPV_AVAILABLE or mpv is None:
+            return False
+        try:
+            self._mini_mpv = mpv.MPV(
+                wid=str(int(self.preview_video.winId())),
+                hwdec="auto-safe",
+                vo="gpu",
+                ytdl=False,
+                tls_verify="no",
+                keep_open="no",
+                volume=85,
+                volume_max=100,
+                cache="yes",
+                cache_secs=10,
+                demuxer_readahead_secs=5,
+                cache_pause="yes",
+                cache_pause_initial="no",
+                cache_pause_wait=1,
+                network_timeout=20,
+                framedrop="vo",
+                user_agent="VLC/3.0.20 LibVLC/3.0.20",
+                stream_lavf_o="seekable=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,rw_timeout=15000000",
+                demuxer_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            )
+            self._mini_mpv.mute = self._mini_muted
+            return True
+        except Exception:
+            self._mini_mpv = None
+            return False
+
+    def toggle_preview(self):
+        if self._mini_playing:
+            self.stop_preview()
+        else:
+            self.start_preview()
+
+    def start_preview(self, ch: dict | None = None):
+        target = ch or self._selected_channel
+        if not target:
+            return
+        # Hard-stop any currently running preview immediately before fetching next channel
+        self.stop_preview()
+        self._mini_tok += 1
+        tok = self._mini_tok
+        self._mini_playing = True
+        self.btn_mini_play.setText("⏹")
+        self.lbl_preview_status.setText(i18n.t("mini_connecting"))
+        self.lbl_preview_status.show()
+        self.lbl_mini_live.setText("● CONNECTING...")
+        self.lbl_mini_live.setStyleSheet("color: #facc15; font-size: 10.5px; font-weight: 800; background: transparent; border: none;")
+
+        item_type = str(target.get("type") or "tv")
+        item_id = str(target.get("id") or "")
+
+        def fetch():
+            if self._client:
+                return self._client.get_streams(item_type, item_id) or []
+            return iptv_manager.get_streams_for_item(item_type, item_id) or []
+
+        def on_ok(streams: list[dict]):
+            if tok != self._mini_tok or not self._mini_playing:
+                return
+            valid = [s for s in streams if s.get("url")]
+            if not valid:
+                self.stop_preview()
+                return
+            self._mini_streams = valid
+            self._mini_stream_idx = 0
+            if not self._ensure_mini_mpv():
+                # Fallback gracefully if headless / missing libmpv
+                self.stop_preview()
+                return
+            self._play_mini_idx(0)
+
+        self._sig_mini = run_async(fetch, on_ok, lambda _: self.stop_preview())
+
+    def _play_mini_idx(self, idx: int):
+        if not self._mini_mpv or idx < 0 or idx >= len(self._mini_streams):
+            return
+        import time as _t
+        self._mini_stream_idx = idx
+        self._mini_start_ts = _t.time()
+        s = self._mini_streams[idx]
+        hints = s.get("behaviorHints") or {}
+        req_h = (hints.get("proxyHeaders") or {}).get("request") or {}
+        try:
+            self._mini_mpv["tls-verify"] = "no"
+            self._mini_mpv["ytdl"] = "no"
+            self._mini_mpv["panscan"] = 1.0 if self._mini_fill else 0.0
+            self._mini_mpv["user-agent"] = req_h.get("User-Agent") or req_h.get("user-agent") or "VLC/3.0.20 LibVLC/3.0.20"
+            self._mini_mpv["referrer"] = req_h.get("Referer") or req_h.get("referer") or ""
+            self._mini_mpv.mute = self._mini_muted
+            self._mini_mpv.command("stop")
+            self._mini_mpv.play(s["url"])
+            self._mini_mpv.pause = False
+        except Exception:
+            return
+        self.preview_stack.setCurrentIndex(1)
+        self.lbl_preview_status.hide()
+        self.lbl_mini_live.setText("● LIVE")
+        self.lbl_mini_live.setStyleSheet("color: #22c55e; font-size: 10.5px; font-weight: 800; background: transparent; border: none;")
+        self._mini_timer.start()
+
+    def _poll_mini_preview(self):
+        if not self._mini_playing or not self._mini_mpv:
+            self._mini_timer.stop()
+            return
+        import time as _t
+        try:
+            idle = bool(getattr(self._mini_mpv, "idle_active", False))
+            h = self._mini_mpv.height or 0
+            pos = self._mini_mpv.time_pos or 0
+            if (idle or (_t.time() - self._mini_start_ts > 6.5)) and h == 0 and pos <= 0.05:
+                nxt = self._mini_stream_idx + 1
+                if nxt < len(self._mini_streams):
+                    self._play_mini_idx(nxt)
+        except Exception:
+            pass
+
+    def _toggle_mini_fill(self):
+        self._mini_fill = not self._mini_fill
+        if self._mini_mpv:
+            try:
+                self._mini_mpv["panscan"] = 1.0 if self._mini_fill else 0.0
+            except Exception:
+                pass
+
+    def _toggle_mini_mute(self):
+        self._mini_muted = not self._mini_muted
+        self.btn_mini_mute.setText("🔇" if self._mini_muted else "🔊")
+        if self._mini_mpv:
+            try:
+                self._mini_mpv.mute = self._mini_muted
+            except Exception:
+                pass
+
+    def stop_preview(self, destroy: bool = True):
+        self._mini_tok += 1
+        self._mini_playing = False
+        self._mini_timer.stop()
+        self.btn_mini_play.setText("▶")
+        self.lbl_preview_status.hide()
+        self.lbl_mini_live.setText("● PREVIEW")
+        self.lbl_mini_live.setStyleSheet("color: #94a3b8; font-size: 10.5px; font-weight: 800; background: transparent; border: none;")
+        self.preview_stack.setCurrentIndex(0)
+        mp = self._mini_mpv
+        if destroy:
+            self._mini_mpv = None
+        if mp:
+            try:
+                mp.mute = True
+                mp.command("stop")
+                mp.command("playlist-clear")
+            except Exception:
+                try:
+                    mp.stop()
+                except Exception:
+                    pass
+            if destroy:
+                try:
+                    mp.terminate()
+                except Exception:
+                    pass
+
+    def shutdown(self):
+        self.stop_preview(destroy=True)
+
+    def clear_search(self):
+        if self.ch_search.text():
+            self.ch_search.clear()
+
+    def hideEvent(self, ev):
+        self.stop_preview()
+        self.clear_search()
+        super().hideEvent(ev)
 
     def _sync_fav_btn(self):
         if not self._selected_channel:
@@ -613,11 +1120,18 @@ class LiveTVPage(QWidget):
         self._epg_sig = run_async(task, on_ok, lambda _: self.epg_box.setText(i18n.t("ltv_epg_empty")))
 
     def retranslate(self):
+        self.active_provider_card.retranslate()
+        self._sync_source_btn_label()
         self.btn_cat_fav.setText(i18n.t("ltv_favorites"))
         self.btn_cat_recent.setText(i18n.t("ltv_recent"))
         self.btn_cat_all.setText(f"{i18n.t('ltv_all_content')}  ({len(self._all_channels)})")
         self.btn_add_sub_hint.setText("+  " + i18n.t("iptv_add_tab"))
         self.ch_search.setPlaceholderText(i18n.t("ltv_search_ch"))
+        self.btn_ch_clear.setToolTip(i18n.t("clear_search"))
+        self.btn_fav_only.setText(i18n.t("fav_only"))
+        self.btn_star_source.setToolTip(i18n.t("star_provider"))
+        self.btn_mini_mute.setToolTip(i18n.t("mini_mute"))
+        self.btn_mini_fs.setToolTip(i18n.t("mini_expand"))
         self.btn_sort.setText("⇅ " + i18n.t("ltv_sort"))
         self.btn_grid.setText("⊞ " + i18n.t("ltv_grid"))
         self.btn_list.setText("☰ " + i18n.t("ltv_list"))

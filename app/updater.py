@@ -74,15 +74,23 @@ def check_for_update(current_version: str = APP_VERSION, ignore_skipped: bool = 
     data = None
     try:
         r = requests.get(GITHUB_RELEASES_API, headers=hdrs, timeout=10)
-        if r.status_code == 404:
+        if r.status_code == 200:
+            cand = r.json()
+            if isinstance(cand, dict) and (cand.get("assets") or []):
+                data = cand
+        if data is None:
             r2 = requests.get(GITHUB_RELEASES_LIST_API, headers=hdrs, timeout=10)
             r2.raise_for_status()
             arr = r2.json()
-            if isinstance(arr, list) and arr:
-                data = arr[0]
-        else:
-            r.raise_for_status()
-            data = r.json()
+            if isinstance(arr, list):
+                for item in arr:
+                    if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+                        continue
+                    if any(str(a.get("name", "")).lower().endswith(".zip") for a in (item.get("assets") or [])):
+                        data = item
+                        break
+                if data is None and arr:
+                    data = arr[0]
     except Exception:
         return None
 

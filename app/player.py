@@ -28,6 +28,7 @@ try:
     MPV_AVAILABLE = True
     MPV_ERROR = ""
 except Exception as e:
+    mpv = None
     MPV_AVAILABLE = False
     MPV_ERROR = str(e)
 
@@ -784,6 +785,8 @@ class PlayerWidget(QWidget):
                 wid=str(int(self.video_surface.winId())),
                 hwdec="auto-safe",
                 vo="gpu",
+                ytdl=False,
+                tls_verify="no",
                 keep_open="yes",
                 sub_auto="fuzzy",
                 sub_font="Segoe UI",
@@ -795,12 +798,14 @@ class PlayerWidget(QWidget):
                 demuxer_max_bytes="400MiB",
                 demuxer_max_back_bytes="100MiB",
                 cache_pause="yes",
-                cache_pause_initial="yes",
-                cache_pause_wait=5,
+                cache_pause_initial="no",
+                cache_pause_wait=2,
                 network_timeout=45,
                 hls_bitrate="max",
                 framedrop="vo",
+                user_agent="VLC/3.0.20 LibVLC/3.0.20",
                 stream_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,rw_timeout=15000000",
+                demuxer_lavf_o="reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
                 screenshot_directory=ss_dir,
                 screenshot_template="MOOZATV_%tY%tm%td_%tH%tM%tS",
             )
@@ -935,7 +940,7 @@ class PlayerWidget(QWidget):
     def _is_live_playlist(self) -> bool:
         m = self._current_meta or {}
         iid = str(m.get("id") or self._current_item_id or "")
-        return m.get("type") == "tv" or iid.startswith(("bein:", "yalla:", "m3u_", "direct_"))
+        return m.get("type") == "tv" or iid.startswith(("bein:", "yalla:", "m3u_", "direct_")) or (iid.startswith("iptv:") and (":live:" in iid or ":m3u:" in iid or ":stalker:" in iid))
 
     def _on_modal_track_selected(self, data):
         if self._modal_mode == "sub" and self.player:
@@ -1376,6 +1381,7 @@ class PlayerWidget(QWidget):
         self._sub_delay = 0.0
         self._audio_delay = 0.0
         self._aspect_idx = 0
+        self._auto_failover_count = 0
         self.play_stream_index(0)
 
     def play_local_file(self, title: str, file_path: str, item_id: str = ""):
@@ -1444,12 +1450,31 @@ class PlayerWidget(QWidget):
 
         hints = stream.get("behaviorHints") or {}
         req_h = (hints.get("proxyHeaders") or {}).get("request") or {}
-        self.player["user-agent"] = req_h.get("User-Agent") or req_h.get("user-agent") or "Mozilla/5.0"
+        ua = req_h.get("User-Agent") or req_h.get("user-agent") or "VLC/3.0.20 LibVLC/3.0.20"
+        self.player["user-agent"] = ua
         self.player["referrer"] = req_h.get("Referer") or req_h.get("referer") or ""
         self.player["http-header-fields"] = [
             f"{k}: {v}" for k, v in req_h.items()
             if k.lower() not in ("user-agent", "referer")
         ]
+        # Fast zap buffer settings for Live TV channels vs larger cache for VOD
+        is_live = self._is_live_playlist() or str(stream.get("url", "")).lower().endswith((".ts", ".m3u8"))
+        try:
+            self.player["tls-verify"] = "no"
+            self.player["ytdl"] = "no"
+            self.player["cache-secs"] = 12 if is_live else 45
+            self.player["demuxer-readahead-secs"] = 6 if is_live else 35
+            self.player["cache-pause-wait"] = 1 if is_live else 2
+            self.player["stream-lavf-o"] = (
+                "seekable=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,rw_timeout=15000000"
+                if is_live else
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,rw_timeout=15000000"
+            )
+            self.player.mute = self._is_muted
+            self.player.command("stop")
+            self.player.command("playlist-clear")
+        except Exception:
+            pass
 
         self.player.play(stream["url"])
         self.player.pause = False
@@ -1485,7 +1510,27 @@ class PlayerWidget(QWidget):
         self.seek_preview_lbl.hide()
         self.video_surface.unsetCursor()
         if self.player:
-            try: self.player.stop()
+            try:
+                self.player.mute = True
+                self.player.pause = True
+                self.player.command("stop")
+                self.player.command("playlist-clear")
+            except Exception:
+                try: self.player.stop()
+                except Exception: pass
+
+    def shutdown(self):
+        try:
+            self._timer.stop()
+            self._fs_hide_timer.stop()
+        except Exception:
+            pass
+        p = self.player
+        self.player = None
+        if p:
+            try: p.stop()
+            except Exception: pass
+            try: p.terminate()
             except Exception: pass
 
     def toggle_pause(self):
@@ -1600,16 +1645,40 @@ class PlayerWidget(QWidget):
     def _sync_ui(self):
         if not self.player or self.is_seeking:
             return
-        pos = self.player.time_pos or 0
-        dur = self.player.duration or 0
-        h = self.player.height or 0
-        paused_cache = bool(getattr(self.player, "paused_for_cache", False))
+        try:
+            pos = self.player.time_pos or 0
+            dur = self.player.duration or 0
+            h = self.player.height or 0
+            paused_cache = bool(getattr(self.player, "paused_for_cache", False))
+        except Exception:
+            return
 
         self._update_quality_badge()
 
         # Center Connecting / Buffering Pill visibility
         now = time.time()
-        connecting = (not self._is_local_file) and bool(self.streams) and (pos <= 0.1 and h == 0) and (now - self._stream_start_ts < 12.0)
+        elapsed = now - self._stream_start_ts
+        idle_now = False
+        try:
+            idle_now = bool(getattr(self.player, "idle_active", False))
+        except Exception:
+            pass
+        if (
+            (not self._is_local_file)
+            and len(self.streams) > 1
+            and h == 0
+            and pos <= 0.05
+            and (idle_now or elapsed > 6.5)
+            and getattr(self, "_auto_failover_count", 0) < len(self.streams) - 1
+        ):
+            self._auto_failover_count = getattr(self, "_auto_failover_count", 0) + 1
+            nxt_idx = (self._current_stream_idx + 1) % len(self.streams)
+            self._osd(f"↻  {i18n.t('next_server_try')}", 2000)
+            self.play_stream_index(nxt_idx)
+            return
+
+        # Center Connecting / Buffering Pill visibility
+        connecting = (not self._is_local_file) and bool(self.streams) and (pos <= 0.1 and h == 0) and (elapsed < 12.0)
         if paused_cache or connecting:
             if not self.center_loader.isVisible():
                 self.lbl_center_status.setText("⏳  " + i18n.t("buffering_stream"))
